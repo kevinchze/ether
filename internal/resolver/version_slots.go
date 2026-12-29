@@ -1967,7 +1967,7 @@ func rejectedAttemptedReleaseIDs(tr *Trace, winnerID string) []string {
 		if !c.Attempted || !c.Rejected || c.ReleaseID == "" || c.ReleaseID == winnerID || seen[c.ReleaseID] {
 			continue
 		}
-		if errors.Is(c.err, core.ErrPreparing) || store.IsDatabaseWriteContention(c.err) {
+		if errors.Is(c.err, core.ErrSourceResting) || errors.Is(c.err, core.ErrPreparing) || store.IsDatabaseWriteContention(c.err) {
 			continue
 		}
 		seen[c.ReleaseID] = true

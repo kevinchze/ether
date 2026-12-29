@@ -272,6 +272,9 @@ func MeteredUsenetBody(ctx context.Context) bool { return ctx.Value(meteredUsene
 // belongs to the engine, without tying that worker to one waiter's cancellation.
 // A quota-bearing budget (WithQuotaBudget) stays one.
 func InheritBackground(dst, src context.Context) context.Context {
+	if IsNewsCheck(src) {
+		dst = WithNewsCheck(dst)
+	}
 	if slot := PlaybackUsenetCheckSlot(src); slot != nil {
 		dst = context.WithValue(dst, playbackUsenetCheckKey{}, slot)
 	}

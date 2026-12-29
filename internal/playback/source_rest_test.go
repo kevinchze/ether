@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -71,6 +72,45 @@ func TestPlayWaitsForAnAccountThatRests(t *testing.T) {
 				defer h.m.mu.Unlock()
 				if _, marked := h.m.stalePrefers[stalePreferKey{movieKey, "good"}]; marked {
 					t.Fatal("the good copy is marked although only the account rested")
+				}
+			})
+		})
+	}
+}
+
+type restingNewsResolver struct {
+	core.Resolver
+	until time.Time
+}
+
+func (r restingNewsResolver) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	if time.Now().Before(r.until) {
+		return nil, core.ErrSourceResting
+	}
+	return r.Resolver.Resolve(ctx, req)
+}
+
+func TestOnlyNewsWaitsForShortRest(t *testing.T) {
+	for _, rest := range []time.Duration{2 * time.Second, 8 * time.Second} {
+		t.Run(rest.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newBubbleHarness(t, []*fakeRelease{mkv("good", 20000, time.Minute)}, []string{"good"}, func(*harness, *Options) {})
+				start := time.Now()
+				end := start.Add(rest)
+				h.m.deps.Resolver = restingNewsResolver{h.resolver, end}
+				h.m.deps.WaitSourceRest = func(ctx context.Context) bool {
+					deadline, ok := ctx.Deadline()
+					if !ok || deadline.Before(end) {
+						return false
+					}
+					time.Sleep(time.Until(end))
+					return true
+				}
+				caps := defaultCaps("rest")
+				caps.Protocol = "vela"
+				ps, err := h.m.PrepareSurfaceWithin(core.WithExplicitPlay(t.Context()), time.Minute, owner, movieKey, caps, "", false)
+				if took := time.Since(start); rest == 2*time.Second && (err != nil || ps.Resolution.Release.ID != "good" || took != rest) || rest == 8*time.Second && (!errors.Is(err, core.ErrSourceResting) || took != 0) {
+					t.Fatalf("Play after %s, %v", took, err)
 				}
 			})
 		})

@@ -185,3 +185,12 @@ func HasUsenetFallback(ctx context.Context) bool {
 	ready, _ := ctx.Value(usenetFallbackKey{}).(bool)
 	return ready
 }
+
+type newsCheckKey struct{}
+
+// WithNewsCheck identifies a pre-play check. A running film can wait for
+// provider recovery, but a check should let the next source play.
+func WithNewsCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, newsCheckKey{}, true)
+}
+func IsNewsCheck(ctx context.Context) bool { return ctx.Value(newsCheckKey{}) == true }

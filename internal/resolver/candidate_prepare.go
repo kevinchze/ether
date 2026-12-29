@@ -514,6 +514,12 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 }
 
 func (s *Service) validateOne(ctx context.Context, rel core.Release) (result validation) {
+	if core.ExplicitPlay(ctx) && protocolOf(rel) == core.ProtocolUsenet && !core.IsOwnerPinnedRelease(ctx, rel.ID) && !core.IsBackgroundCheck(ctx) {
+		if news, ok := s.verifier.(interface{ AllProvidersResting() bool }); ok && news.AllProvidersResting() {
+			return validation{rel: rel, err: core.ErrSourceResting}
+		}
+		ctx = core.WithNewsCheck(ctx)
+	}
 	playChecks, _ := ctx.Value(autoPlayChecksKey{}).(*autoPlayChecks)
 	leavePlace := func() {}
 	if beside, _ := ctx.Value(besideQuietKey{}).(bool); playChecks != nil && !beside {

@@ -35,6 +35,7 @@ func TestViewerPlaybackErrorsKeepDiagnosticsPrivate(t *testing.T) {
 		{err: &core.UncachedError{Err: core.ErrNotCached}, status: 404, message: core.CopyNotReadyMessage},
 		{err: &core.SourcesError{Profile: "PrivateSource", Nobody: true}, status: 404, message: core.SourcesViewerMessage},
 		{err: &core.SourcesError{Profile: "PrivateSource"}, status: 404, message: core.SourcesViewerMessage},
+		{err: core.ErrSourceResting, status: 503},
 		{err: core.ErrDebridAddPaced, status: 503, message: core.CopyCheckTimeoutMessage},
 		{err: core.ErrKindCandidatesRejected, status: 422},
 	}

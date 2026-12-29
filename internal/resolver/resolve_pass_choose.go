@@ -243,6 +243,10 @@ func (pass *resolvePass) settleEmptySlate() passAnswer {
 			s.notePinForClient(pass.ctx, pass.title.Key, pass.pinID, PinRejected, candidateReason(&pass.trace, pass.pinID), clientDisplayName(pass.req.Client))
 			pass.trace.PinStatus = "rejected: " + candidateReason(&pass.trace, pass.pinID)
 		}
+		if pass.route != nil && pass.route.newsResting && pass.searchErr == nil && pass.ctx.Err() == nil {
+			pass.trace.Err = "news providers resting"
+			return answered(nil, core.ErrSourceResting)
+		}
 		// Client/profile restrictions and temporary source skips do not prove
 		// that the title is unavailable for everyone.
 		if !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && pass.searchErr == nil && !pass.coverage.Incomplete() {
