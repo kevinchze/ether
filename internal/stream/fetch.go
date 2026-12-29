@@ -54,6 +54,7 @@ type flightKey struct {
 
 // flight is one in-progress segment fetch that same-priority requests join.
 type flight struct {
+	newsCheck   bool   // started by a pre-play check with no recovery hold
 	id          string // message-ID of the article
 	encoderWarm bool
 	warmDemand  atomic.Pointer[warmArticleDemand]
@@ -210,6 +211,12 @@ hedge:
 		}
 		if !abandoned {
 			return seg, err
+		}
+		// The viewer already has a recovery deadline. On a retry after a
+		// check, let the shared hold govern recovery without nesting the
+		// provider's two-second retry inside it.
+		if e.isProviderBackoff(err) {
+			ctx = core.WithNewsCheck(ctx)
 		}
 		// The completed flight was abandoned, or its owner was refused
 		// admission. Retry on behalf of this request.
@@ -408,6 +415,8 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			fl.liveWaiters = 1
 			if until, ok := backoffHoldDeadline(ctx); ok {
 				fl.holdUntil = until
+			} else {
+				fl.newsCheck = core.IsNewsCheck(ctx)
 			}
 		}
 		e.flights[fkey] = fl
@@ -487,6 +496,12 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 				holdTimer.Stop()
 			}
 			if fl.err != nil && errors.Is(fl.err, context.Canceled) && ctx.Err() == nil && e.ctx.Err() == nil {
+				return nil, true, fl.err
+			}
+			// A viewer may join after the check saw no live hold, even
+			// while the worker is still trying the disk. Use the original
+			// reader deadline on a new attempt with its own admission.
+			if joined && fl.newsCheck && prio == core.PriorityLive && hasCallerHold && time.Now().Before(callerHold) && e.isProviderBackoff(fl.err) {
 				return nil, true, fl.err
 			}
 			if joined && (errors.Is(fl.err, core.ErrStreamLimit) ||
