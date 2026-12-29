@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,13 +19,9 @@ import (
 // and each article command. The dial also includes TLS and the greeting.
 func TestHealthyFirstCopyAtDistance(t *testing.T) {
 	const exchange = 60 * time.Millisecond
-	for _, tc := range []struct {
-		slots   int
-		refused bool
-	}{{10, false}, {30, false}, {10, true}, {30, true}} {
-		slots := tc.slots
+	for _, slots := range []int{10, 30} {
 		for _, warm := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%d/refused=%t/warm=%t", slots, tc.refused, warm), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%d/warm=%t", slots, warm), func(t *testing.T) {
 				measure := func(checks int) (check, first time.Duration) {
 					synctest.Test(t, func(t *testing.T) {
 						srv := nntptest.Start(t, nntptest.Options{Pipe: true, Username: "user", Password: "pass", Latency: exchange, MaxConns: slots})
@@ -34,31 +29,11 @@ func TestHealthyFirstCopyAtDistance(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						providers := []config.UsenetProvider{srv.Provider("news", slots)}
-						if tc.refused {
-							providers[0].Priority = 1
-							providers = append([]config.UsenetProvider{{ID: "first", Host: "first.invalid", Port: 119, Enabled: true, Connections: 1}}, providers...)
-						}
-						f := usenet.New(providers[:1], usenet.Options{BackoffMin: time.Minute, FailThreshold: 1, MinIdle: -1, KeepAlive: -1, Retries: -1, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-							if addr == "first.invalid:119" {
-								time.Sleep(exchange)
-								return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
-							}
+						f := usenet.New([]config.UsenetProvider{srv.Provider("news", slots)}, usenet.Options{MinIdle: -1, KeepAlive: -1, Retries: -1, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 							time.Sleep(3 * exchange)
 							return srv.Dial(ctx, network, addr)
 						}})
 						defer f.Close()
-						if tc.refused {
-							// Put the first provider in backoff before the press.
-							// Add the other without warming any of its connections.
-							if _, err := f.Body(t.Context(), rel.Files[0].Segments[0].MessageID, nil, core.PriorityLive); err == nil {
-								t.Fatal("first provider should refuse the connection")
-							}
-							if f.HasServingProvider() {
-								t.Fatal("first provider did not enter backoff")
-							}
-							f.Update(providers)
-						}
 						e := New(f, nil, Options{HealthSamples: 12}, nil)
 						defer e.Close()
 						if warm {

@@ -873,13 +873,6 @@ const liveStatFanout = 16
 
 type checkStatWidth struct{}
 
-// Account for the early BODY requests only on the provider whose spare
-// connections were measured. Another provider has its own budget.
-type checkShare struct {
-	pool  *pool
-	width int
-}
-
 // ShareCheck starts header reads alongside STAT, keeping one connection
 // for each remaining copy. Count the headers before any goroutine starts.
 func (f *Fetcher) ShareCheck(ctx context.Context, bodies int) (context.Context, int) {
@@ -888,16 +881,9 @@ func (f *Fetcher) ShareCheck(ctx context.Context, bodies int) (context.Context, 
 	if progress == nil || progress.Checks <= 1 || len(pools) == 0 {
 		return ctx, 0
 	}
-	for _, p := range pools {
-		spare := p.spare(core.PriorityLive, time.Time{})
-		if spare == 0 {
-			continue
-		}
-		width := max(1, spare-(progress.Checks-1))
-		early := min(bodies, width-1)
-		return context.WithValue(ctx, checkStatWidth{}, checkShare{p, width - early}), early
-	}
-	return ctx, 0
+	width := max(1, pools[0].spare(core.PriorityLive, time.Time{})-(progress.Checks-1))
+	early := min(bodies, width-1)
+	return context.WithValue(ctx, checkStatWidth{}, width-early), early
 }
 
 // StatStream checks a set of articles with pipelined STAT, reporting each
@@ -1161,8 +1147,8 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 					// Don't wait for the last answer of a pipelined batch.
 					run.firstAnswer = sync.OnceFunc(func() { answered <- run })
 					run.width = max(1, p.spare(slotPrio, time.Time{})-(progress.Checks-1))
-					if share, ok := ctx.Value(checkStatWidth{}).(checkShare); ok && share.pool == p {
-						run.width = min(run.width, share.width)
+					if width, ok := ctx.Value(checkStatWidth{}).(int); ok {
+						run.width = min(run.width, width)
 					}
 					if run.width < base+extra {
 						// A small tail handed to a new connection on the first
