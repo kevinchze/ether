@@ -197,7 +197,7 @@ func (s *Service) openSharedRelay(ctx context.Context, viewer *session, info cor
 	input := &session{
 		info: viewer.info, caps: viewer.caps, user: viewer.user, ctx: lifetime,
 		inputSource: viewer.inputSource, inputURL: viewer.inputURL, inputHeaders: viewer.inputHeaders,
-		sniffedManifest: viewer.sniffedManifest, steadyRefused: viewer.steadyRefused, copyFirst: viewer.copyFirst,
+		sniffedManifest: viewer.sniffedManifest, steadyRefused: viewer.steadyRefused, copyFirst: viewer.copyFirst, recording: viewer.recording,
 	}
 	replaced := s.transferInput(viewer, input)
 	viewer.mu.Unlock()

@@ -119,6 +119,7 @@ type inputGrant struct {
 	variantCaps         core.ClientCaps // immutable input quality ceilings
 	variantLogged       sync.Once
 	networkDenialLogged sync.Once
+	lapped              atomic.Int64 // how often its reader skipped, see readAs
 
 	login        *loginLease
 	releaseSlot  func()

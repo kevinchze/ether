@@ -67,6 +67,9 @@ type SourceHistory struct {
 	LastErrorAt  time.Time `json:"lastErrorAt,omitempty"`
 	LastPlayed   time.Time `json:"lastPlayed,omitempty"`
 
+	// Unsound converts the next start (see unsound_source.go).
+	Unsound unsoundSource `json:"unsound,omitzero"`
+
 	// Height is the largest picture seen here. A viewer's limits can choose a
 	// smaller variant, which says nothing about the source.
 	Height int `json:"height,omitempty"`

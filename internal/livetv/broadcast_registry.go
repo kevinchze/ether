@@ -47,6 +47,19 @@ type broadcastLease struct {
 	startBefore       int64 // media before this existed when the limit was set
 }
 
+// viewed tells the provider's planner that a viewer has fetched a piece.
+func (l *broadcastLease) viewed() {
+	l.mu.Lock()
+	b := l.broadcast
+	l.mu.Unlock()
+	if b == nil {
+		return
+	}
+	if p, ok := b.planner.(*providerBroadcastPlanner); ok {
+		p.viewedAt.Store(time.Now().UnixNano())
+	}
+}
+
 func (r *broadcastRegistry) hasActive() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()

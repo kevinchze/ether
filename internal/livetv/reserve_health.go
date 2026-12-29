@@ -76,6 +76,8 @@ type UpstreamHealth struct {
 	copyCadence time.Duration
 	// torn counts the places where packets of the picture were missing (TS).
 	torn int64
+	// lapped counts how often this session's reader fell behind the ring and skipped (TS).
+	lapped int64
 	// copyTypicalCadence is the median segment duration in the current HLS
 	// provider window, used to distinguish single-GOP segments from multi-GOP
 	// provider segments that copy-relay subdivides at inner keyframes.

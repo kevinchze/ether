@@ -61,6 +61,7 @@ type DirectStream struct {
 
 type session struct {
 	piece                mediacheck.Play
+	recording            bool                   // tuned by the recorder, nobody watches it
 	velaLive             *core.VelaLivePlayback // immutable observations replaced under mu
 	velaEventMu          sync.Mutex
 	velaReplaced         bool                         // a Go Live successor retained the public Vela ID
@@ -689,6 +690,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 		channelPIN:    pin,
 		tuneStartedAt: started,
 		copyFirst:     copyFirst,
+		recording:     ctx.Value(dvrTuneKey{}) != nil,
 		info: SessionInfo{
 			ID: attemptID, SubscriptionID: s.nextSubscription,
 			ActivityID: liveSessionID(), ClientSessionID: clientSessionID,
@@ -1212,7 +1214,15 @@ func (s *Service) touchMedia(ss *session) {
 	shared := ss.broadcast != nil || ss.owned != nil && ss.owned.relay == nil
 	src := ss.inputSource
 	back := ss.paused.yielded.Swap(false)
+	owned, lease := ss.owned, ss.broadcast
 	ss.mu.Unlock()
+	switch {
+	case ss.recording:
+	case lease != nil:
+		lease.viewed()
+	case owned != nil:
+		owned.tl.viewed()
+	}
 	if back && !s.takePlaceBack(ss) {
 		return
 	}
@@ -1376,7 +1386,7 @@ func (s *Service) startIPTVSession(ctx context.Context, ss *session, relaySeed *
 		return core.ErrNotFound
 	}
 	gen := ss.generation
-	stage := &session{info: ss.info, user: ss.user, caps: ss.caps, ctx: ss.ctx, copyFirst: ss.copyFirst, steadyRefused: ss.steadyRefused, ephemeral: ss.ephemeral, direct: ss.direct}
+	stage := &session{info: ss.info, user: ss.user, caps: ss.caps, ctx: ss.ctx, copyFirst: ss.copyFirst, recording: ss.recording, steadyRefused: ss.steadyRefused, ephemeral: ss.ephemeral, direct: ss.direct}
 	ss.mu.Unlock()
 
 	ctx, cancel := ss.bindContext(ctx)
@@ -1612,7 +1622,7 @@ func (s *Service) startIPTVSource(ctx context.Context, ss *session, sniffBudget,
 					// and clients that only play fMP4 cannot consume MPEG-TS HLS.
 					dec := s.transcoder().Decide(*info, ss.caps, core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1})
 					needsFMP4 := broadcastUsesFMP4(ss.caps) && !strings.EqualFold(info.Container, "mp4") && !strings.EqualFold(info.Container, "fmp4")
-					if !dec.VideoCopy || !dec.AudioCopy || info.Video().Codec == "hevc" || needsFMP4 || ctx.Value(dvrTuneKey{}) != nil {
+					if !dec.VideoCopy || !dec.AudioCopy || info.Video().Codec == "hevc" || needsFMP4 || s.convertsTorn(ss, *info) || ctx.Value(dvrTuneKey{}) != nil {
 						startCtx, stopStart := armStartBudget(info)
 						defer stopStart()
 						return s.startIPTVRelay(startCtx, ss, *info)
