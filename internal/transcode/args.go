@@ -59,6 +59,7 @@ type runSpec struct {
 	SoftSubtitleIndex   int
 	LoopInput           bool
 	LiveKeyframeOpening bool
+	LiveAnalysedOnce    bool // a run before this one read the live input
 	LiveKeyframeInput   bool
 	LiveInput           bool
 	LiveFromBacklog     bool // live HLS input: start at its first listed segment
@@ -734,9 +735,10 @@ func buildCodecArgs(s runSpec) []string {
 		// so UHD uses a budget for at least 40 Mbps.
 		probeBytes := min(liveProbeKbps, 200_000) * 250 // 2 s × 1000 / 8
 		args = append(args, "-probesize", strconv.Itoa(probeBytes), "-analyzeduration", "2000000")
-	} else if s.LiveKeyframeOpening && s.Info.Container == "mpegts" {
+	} else if s.LiveKeyframeOpening && !s.LiveAnalysedOnce && s.Info.Container == "mpegts" {
 		// Match the successful live probe's initial budget. Further runs
-		// restore normal analysis if this demuxer needs a longer sample.
+		// restore normal analysis if this demuxer needs a longer sample: with
+		// large pictures the first sound can lie behind this one.
 		// Keep the packets read during analysis, including the opening IDR.
 		args = append(args, "-probesize", "524288", "-analyzeduration", "500000")
 	} else if s.LiveInput && s.Info.Container == "hls" {
