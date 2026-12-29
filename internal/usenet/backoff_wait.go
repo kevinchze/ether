@@ -262,3 +262,26 @@ func waitAnySignal(ctx context.Context, haveDue bool, wait time.Duration, signal
 		}
 	}
 }
+
+// AllProvidersResting includes backfill accounts. An established connection
+// can still answer during dial backoff, and a probe in flight may still win.
+func (f *Fetcher) AllProvidersResting() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.RLock()
+	pools := f.pools
+	f.mu.RUnlock()
+	resting := false
+	for _, p := range pools {
+		_, disabled, timed, _, _ := p.brk.backoffWait(p.establishedCount() > 0)
+		if disabled {
+			continue
+		}
+		if !timed {
+			return false
+		}
+		resting = true
+	}
+	return resting
+}

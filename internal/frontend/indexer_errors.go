@@ -138,7 +138,7 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 		message := core.RecordingNodeOfflineMessage
 		fallback := strings.ReplaceAll(message, "{node}", recording.Node)
 		return "recording_unavailable", http.StatusServiceUnavailable, rowtext.Template(message, "node", recording.Node).Render(rowtext.Locale(languages...), fallback)
-	case errors.Is(err, core.ErrSourceAuth):
+	case errors.Is(err, core.ErrSourceAuth), errors.Is(err, core.ErrSourceResting):
 		return "playback_unavailable", http.StatusServiceUnavailable, text.unavailable
 	case errors.Is(err, core.ErrUnreleased):
 		return "title_unreleased", http.StatusConflict, unreleasedMessage(err, locale)

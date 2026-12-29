@@ -3,6 +3,8 @@ package resolver
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"math/rand/v2"
 	"net"
 	"sync/atomic"
@@ -139,6 +141,92 @@ func TestAReadyTorrentPlaysWhileTheNewsProvidersAreAway(t *testing.T) {
 					t.Errorf("%s after %v", res.Release.ID, took)
 				} else {
 					t.Logf("%s after %v", res.Release.ID, took)
+				}
+			})
+		})
+	}
+}
+
+func TestFullAccountsOnPlay(t *testing.T) {
+	for _, count := range []int{0, 1, 4, 10} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := nntptest.Start(t, nntptest.Options{Pipe: true, Username: "user", Password: "pass", Latency: 20 * time.Millisecond})
+				payload := make([]byte, 2<<20)
+				_, _ = rand.NewChaCha8([32]byte{2}).Read(payload)
+				post, err := srv.Post(map[string][]byte{"The.Signal.1999.1080p.WEB-DL.mkv": payload}, 64<<10, nntptest.PostOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var ready atomic.Bool
+				srv.SetFault(func(cmd, arg string) nntptest.Fault {
+					if cmd == "AUTHINFO" && arg == "PASS pass" && !ready.Load() {
+						return nntptest.Fault{Code: 502, Text: "too many connections"}
+					}
+					return nntptest.Fault{}
+				})
+				p, q := srv.Provider("first", 10), srv.Provider("second", 10)
+				p.Host, q.Host = "one.test", "two.test"
+				news := usenet.New([]config.UsenetProvider{p, q}, usenet.Options{MinIdle: -1, KeepAlive: -1, DialContext: srv.Dial})
+				defer news.Close()
+				engine := stream.New(news, nothingCached{}, stream.Options{}, nil)
+				defer engine.Close()
+				both := newsAndTorrent{engine, post.NZB}
+				cfg := testCfg()
+				cfg.Resolver.SourcePreference = PreferUsenet
+				cfg.Resolver.MaxCandidates = 12
+				releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+				if count == 0 {
+					releases = releases[:1]
+				}
+				for i := 1; i < count; i++ {
+					r := rel(fmt.Sprintf("copy%d", i), fmt.Sprintf("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-GRP%d", i), 8000+int64(i))
+					r.NZBURL = r.ID
+					releases = append(releases, r)
+				}
+				s := New(newsIndexer{&fakeIndexer{releases: releases}, both}, both, nil, cfg, Options{Verifier: news, UsenetServing: news.HasServingProvider})
+				defer s.Close()
+				s.SetSourceSignals(cachedSet{hashA: true})
+				ctx := core.WithExplicitPlay(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback))
+				req := core.ResolveRequest{Title: matrixTitle(), Client: webCaps()}
+				if count == 0 {
+					start := time.Now()
+					if _, err := s.Resolve(ctx, req); !errors.Is(err, core.ErrSourceResting) || time.Since(start) > time.Second {
+						t.Fatalf("cold news alone after %v: %v", time.Since(start), err)
+					}
+					return
+				}
+				for i := range 3 {
+					want := core.ProtocolTorrent
+					if i == 1 {
+						only := append([]core.Release{releases[0]}, releases[2:]...)
+						other := New(newsIndexer{&fakeIndexer{releases: only}, both}, both, nil, cfg, Options{Verifier: news, UsenetServing: news.HasServingProvider})
+						defer other.Close()
+						before := time.Now()
+						if _, err := other.Resolve(ctx, req); !errors.Is(err, core.ErrSourceResting) || time.Since(before) != 0 {
+							t.Errorf("only news after %v: %v", time.Since(before), err)
+						}
+						for _, r := range only {
+							if s.recentlyFailedRelease(r) {
+								t.Errorf("account refusal held against %s", r.ID)
+							}
+						}
+					}
+					if i == 2 {
+						ready.Store(true)
+						time.Sleep(3 * time.Minute)
+						want = core.ProtocolUsenet
+					}
+					start := time.Now()
+					res, err := s.Resolve(ctx, req)
+					if err != nil {
+						t.Fatalf("press %d after %v: %v", i, time.Since(start), err)
+					}
+					took := time.Since(start)
+					t.Logf("press %d: %s after %v, %d connections", i, res.Release.ID, took, srv.Stats().Accepted)
+					if res.Release.Protocol != want || took >= 3*time.Second || i == 1 && took != 0 {
+						t.Errorf("want %s promptly", want)
+					}
 				}
 			})
 		})

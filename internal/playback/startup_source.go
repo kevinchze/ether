@@ -37,7 +37,13 @@ func (m *Manager) waitSourceRest(ctx context.Context, s *session, started time.T
 		!errors.Is(err, core.ErrNotAvailable) && !errors.Is(err, core.ErrSourceUnavailable) && !errors.Is(err, core.ErrMoreCandidates) {
 		return false
 	}
-	ctx, cancel := context.WithDeadline(ctx, started.Add(startupSelectionTimeout-startupCandidateIdle))
+	deadline := started.Add(startupSelectionTimeout - startupCandidateIdle)
+	// Every available news account is resting. Give a short rest one
+	// chance across the whole slate, without waiting for each copy.
+	if errors.Is(err, core.ErrSourceResting) {
+		deadline = started.Add(5 * time.Second)
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	begun := time.Now()
 	if !m.deps.WaitSourceRest(ctx) {

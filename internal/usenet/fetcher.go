@@ -1544,6 +1544,11 @@ func (f *Fetcher) each(ctx context.Context, id, kind string, req routeReq, op fu
 		// over the current providers.
 		err = f.eachOnce(ctx, id, kind, req, op, &swapped)
 	}
+	// A pre-play check has no reason to hold the next source behind
+	// every copy on the same resting accounts. A running read still waits.
+	if errors.Is(err, ErrProviderBackoff) && core.IsNewsCheck(ctx) && f.AllProvidersResting() {
+		return err
+	}
 	// Only after every provider was tried may a BODY wait for recovery. Healthy
 	// backfill remains immediate; missing/corrupt/auth failures never enter this
 	// loop. One fixed budget spans all probes, so a broken provider cannot turn

@@ -19,6 +19,7 @@ type usenetRouting struct {
 	failedPreference, pinStatus          string
 	first                                Trace
 	firstOptimistic                      bool
+	newsResting                          bool
 	completedAnimePool                   *[]core.Release
 	discoveryDeadline                    time.Time
 	search                               *usenetSearchHandoff
@@ -123,6 +124,7 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 	}
 	fallback := *route
 	fallback.fallback = true
+	fallback.newsResting = errors.Is(err, core.ErrSourceResting)
 	return s.resolvePass(ctx, req, profile, q, dec, &fallback)
 }
 

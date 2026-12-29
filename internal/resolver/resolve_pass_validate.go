@@ -577,6 +577,12 @@ func (pass *resolvePass) settleFailure() passAnswer {
 			return answered(nil, fmt.Errorf("provider busy: %w", ct.err))
 		}
 	}
+	for _, c := range all {
+		if errors.Is(pass.trace.Candidates[c.trace].err, core.ErrSourceResting) && pass.ctx.Err() == nil {
+			pass.trace.Err = "news providers resting"
+			return answered(nil, core.ErrSourceResting)
+		}
+	}
 	// A capped warm-up did not check every candidate, so it proves nothing.
 	totalMembers := countGroupedMembers(pass.candidates)
 	if !pass.clientRejected && !pass.rescueSkipped && !pass.hasExclude && totalMembers <= maxHealthAttempts && !(core.IsSpeculative(pass.ctx) && totalMembers > speculativeHealthAttempts) && !pass.coverage.Incomplete() {
