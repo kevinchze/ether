@@ -549,30 +549,67 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	return entry, access, sessions, live
 }
 
-// reopenDeferredHLS opens a deferred neighbour at its first HLS read. The
-// ask is planned and opened then, as an ordinary play, so permission is
+// entryBySession finds a peer's entry by the session it was opened under.
+func (x *anonIndex) entryBySession(peer netip.Addr, sessionID string) (anonEntry, bool) {
+	if !peer.IsValid() || sessionID == "" {
+		return anonEntry{}, false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(time.Now())
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for _, e := range list {
+			if e.sessionID == sessionID {
+				return e, true
+			}
+		}
+	}
+	return anonEntry{}, false
+}
+
+// openDeferredHLS opens a deferred neighbour at its first HLS read, or
+// reopens one whose session a later open on the device retired. The ask
+// is planned and opened then, as an ordinary play, so permission is
 // checked as it stands at the read and the title left behind keeps its
-// place. A nil viewer takes the note's own viewer and device, for a
-// credential-less first read from the same peer.
-func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
+// place. The reopen lock covers plan, open and note only; serving is
+// the caller's, after it. The note takes the session id only once its
+// stream has started, so a failed first read leaves the note as it was.
+// A second first read finds that session live and is served from it.
+func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) (string, bool) {
 	if i.anon == nil || i.host.Sessions == nil {
-		return false
+		return "", false
 	}
 	i.anon.reopen.Lock()
 	defer i.anon.reopen.Unlock()
 	entry, ok := i.anon.lookup(peer, key)
-	if !ok || entry.plan == nil || entry.sessionID != "" || entry.channel != "" {
-		return false
+	if !ok || entry.plan == nil || entry.channel != "" {
+		return "", false
 	}
 	if viewer == nil {
 		stored := entry.viewer
 		viewer, device = &stored, entry.device
 	}
 	if entry.viewer.ID != viewer.ID || entry.device.ID == "" || entry.device.ID != device.ID {
-		return false
+		return "", false
+	}
+	if entry.sessionID != "" {
+		if _, sessions, live := i.liveAnonymousSession(r, entry); live {
+			for _, session := range sessions {
+				if session.ID == entry.sessionID && session.MediaPath != "" {
+					return session.MediaPath, true
+				}
+			}
+			return "", false
+		}
+		if !entry.superseded {
+			return "", false
+		}
 	}
 	if _, ok := i.authorizePlaybackItem(r, viewer, key); !ok {
-		return false
+		return "", false
 	}
 	request := *entry.plan
 	request.Viewer = viewer
@@ -582,17 +619,27 @@ func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, pee
 	request.Intent.Queued = false
 	plan, err := i.host.Sessions.Plan(frontend.WithPlaybackDelivery(r.Context()), request)
 	if err != nil || plan.Estimated {
-		return false
+		return "", false
 	}
 	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: i.protocol, PlanID: plan.ID, Viewer: viewer, Device: device})
 	if err != nil {
-		return false
+		return "", false
 	}
 	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: i.protocol}
-	i.rememberAnonymousSession(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request)
 	url, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamHLS, Position: request.Intent.Position, FullTimeline: true})
 	if err != nil {
 		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		return "", false
+	}
+	i.rememberAnonymousSession(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request)
+	return url, true
+}
+
+// reopenDeferredHLS serves a deferred neighbour's first HLS read from
+// the session openDeferredHLS opened for it.
+func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
+	url, ok := i.openDeferredHLS(r, peer, key, viewer, device)
+	if !ok {
 		return false
 	}
 	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
@@ -639,8 +686,9 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 			return false
 		}
 	}
-	if format == frontend.StreamHLS && entry.sessionID == "" && r.Method == http.MethodGet {
-		return i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{})
+	if format == frontend.StreamHLS && (entry.sessionID == "" || entry.superseded) && r.Method == http.MethodGet &&
+		i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{}) {
+		return true
 	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {

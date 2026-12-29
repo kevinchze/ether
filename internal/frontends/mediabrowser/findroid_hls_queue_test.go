@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,12 @@ type neighbourStage struct {
 	opened   *int
 	live     *[]frontend.Session
 	intents  *[]frontend.PlayIntent
+
+	currentAnswer neighbourAnswer
+	failStarts    *int
+	blockSession  *string
+	blockEntered  chan struct{}
+	blockRelease  chan struct{}
 }
 
 type neighbourAnswer struct {
@@ -79,6 +86,11 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 	var intents []frontend.PlayIntent
 	planItems := map[string]frontend.RatingKey{}
 	opened := 0
+	failStarts := 0
+	blockSession := ""
+	blockEntered := make(chan struct{}, 1)
+	blockRelease := make(chan struct{})
+	blocked := false
 	broker := frontendtest.Sessions{
 		PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
 			id := "plan-" + ids.RatingKeyGUID(req.Item)
@@ -103,6 +115,10 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 		},
 		SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) { return live, nil },
 		StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, id string, _ frontend.StreamRequest) (string, error) {
+			if failStarts > 0 {
+				failStarts--
+				return "", errors.New("stream start failed")
+			}
 			return "/sessions/media/" + id + "/scoped/master.m3u8", nil
 		},
 		StopFunc: func(_ context.Context, _ frontend.SessionAccess, id string) error {
@@ -116,6 +132,11 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 			if len(parts) < 4 || len(live) == 0 || live[0].ID != parts[3] {
 				http.NotFound(w, r) // a retired session answers nothing
 				return
+			}
+			if blockSession != "" && parts[3] == blockSession && !blocked {
+				blocked = true
+				blockEntered <- struct{}{}
+				<-blockRelease
 			}
 			switch {
 			case strings.HasSuffix(r.URL.Path, "master.m3u8"):
@@ -142,6 +163,7 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 	t.Cleanup(func() { _ = inst.Close(context.Background()) })
 	return &neighbourStage{
 		inst: inst, episodes: episodes, opened: &opened, live: &live, intents: &intents,
+		failStarts: &failStarts, blockSession: &blockSession, blockEntered: blockEntered, blockRelease: blockRelease,
 		auth: `MediaBrowser Client="` + client + `", Device="Phone", DeviceId="phone", Version="1.2.0", Token="grant"`,
 	}
 }
@@ -204,7 +226,17 @@ func (s *neighbourStage) readPiece(t *testing.T, body, itemID string, withAuth b
 	if next == "" {
 		t.Fatalf("no reference in playlist %q", body)
 	}
-	w := s.get(t, "/jellyfin/Videos/"+itemID+"/"+next, withAuth)
+	path := next
+	if strings.HasPrefix(next, "http") {
+		parsed, err := url.Parse(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path = parsed.EscapedPath()
+	} else if !strings.HasPrefix(next, "/") {
+		path = "/jellyfin/Videos/" + itemID + "/" + next
+	}
+	w := s.get(t, path, withAuth)
 	if strings.Contains(next, ".m3u8") {
 		if w.Code != 200 {
 			t.Fatalf("media playlist = %d: %s", w.Code, w.Body.String())
@@ -220,8 +252,9 @@ func (s *neighbourStage) readPiece(t *testing.T, body, itemID string, withAuth b
 func (s *neighbourStage) playCurrent(t *testing.T) (current frontend.RatingKey) {
 	t.Helper()
 	current = s.episodes[1].Key
-	if answer := s.playbackInfo(t, current); answer.code != 200 || answer.PlaySessionID != "session-1" {
-		t.Fatalf("play current episode: %+v", answer)
+	s.currentAnswer = s.playbackInfo(t, current)
+	if s.currentAnswer.code != 200 || s.currentAnswer.PlaySessionID != "session-1" {
+		t.Fatalf("play current episode: %+v", s.currentAnswer)
 	}
 	if w := s.get(t, "/jellyfin/Videos/"+ids.RatingKeyGUID(current)+"/master.m3u8?PlaySessionId=session-1", true); w.Code != 200 {
 		t.Fatalf("current playlist = %d: %s", w.Code, w.Body.String())
@@ -304,6 +337,113 @@ func TestConvertedEpisodeNeighboursDoNotStopIt(t *testing.T) {
 	s.readPiece(t, w.Body.String(), prevID, false)
 	if *s.opened != 3 || len(*s.live) != 1 || (*s.live)[0].Item != previous {
 		t.Fatalf("after previous: opened=%d live=%v", *s.opened, *s.live)
+	}
+}
+
+// A first read whose stream start fails leaves the note as it was: the
+// same address opens on a second read.
+func TestDeferredHLSFirstStartFailureRetriesSameAddress(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	next := s.episodes[2].Key
+	answer := s.playbackInfo(t, next)
+	if answer.PlaySessionID != "" {
+		t.Fatalf("neighbour ask opened %+v", answer)
+	}
+	address := answerPath(t, answer)
+	*s.failStarts = 1
+	if w := s.get(t, address, true); w.Code == 200 {
+		t.Fatalf("first read with a failed start = 200, want an error")
+	}
+	w := s.get(t, address, true)
+	if w.Code != 200 {
+		t.Fatalf("second read of the same address = %d: %s", w.Code, w.Body.String())
+	}
+	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(next), true)
+	if len(*s.live) != 1 || (*s.live)[0].Item != next {
+		t.Fatalf("after retry live = %v", *s.live)
+	}
+}
+
+// Two first reads of the same address at once both get the session the
+// first one opened.
+func TestDeferredHLSConcurrentFirstReadsShareSession(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	next := s.episodes[2].Key
+	address := answerPath(t, s.playbackInfo(t, next))
+	codes := make(chan int, 2)
+	for range 2 {
+		go func() { codes <- s.get(t, address, true).Code }()
+	}
+	for range 2 {
+		select {
+		case code := <-codes:
+			if code != 200 {
+				t.Fatalf("concurrent first read = %d, want 200 for both", code)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("concurrent first reads did not finish")
+		}
+	}
+	if *s.opened != 2 {
+		t.Fatalf("concurrent first reads opened %d sessions, want current plus one", *s.opened)
+	}
+}
+
+// Serving one reopened neighbour slowly must not hold another reopen:
+// the lock covers plan, open and note, not the answer's delivery.
+func TestDeferredHLSServeDoesNotBlockOtherReopen(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	previousAnswer := s.playbackInfo(t, s.episodes[0].Key)
+	nextAnswer := s.playbackInfo(t, s.episodes[2].Key)
+	*s.blockSession = "session-2"
+	first := make(chan int, 1)
+	go func() { first <- s.get(t, answerPath(t, nextAnswer), true).Code }()
+	select {
+	case <-s.blockEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the blocked serve never started")
+	}
+	other := make(chan int, 1)
+	go func() { other <- s.get(t, answerPath(t, previousAnswer), true).Code }()
+	select {
+	case code := <-other:
+		if code != 200 {
+			t.Fatalf("other reopen while one serves = %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("another reopen waited on a slow serve")
+	}
+	close(s.blockRelease)
+	if code := <-first; code != 200 {
+		t.Fatalf("blocked serve = %d", code)
+	}
+}
+
+// Next to episode 3, then Previous back to episode 2 at the address the
+// player kept for it, which names its retired session: that read opens
+// episode 2 again, as a credential-less file's read does.
+func TestKeptAddressOfLeftEpisodeReopensIt(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	current := s.playCurrent(t)
+	kept := answerPath(t, s.currentAnswer)
+	next := s.episodes[2].Key
+	nextAnswer := s.playbackInfo(t, next)
+	if w := s.get(t, answerPath(t, nextAnswer), true); w.Code != 200 {
+		t.Fatalf("next = %d: %s", w.Code, w.Body.String())
+	}
+	if len(*s.live) != 1 || (*s.live)[0].Item != next {
+		t.Fatalf("after next live = %v", *s.live)
+	}
+	w := s.get(t, kept, false)
+	if w.Code != 200 {
+		t.Fatalf("kept address %q of the left episode = %d: %s", kept, w.Code, w.Body.String())
+	}
+	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(current), false)
+	if len(*s.live) != 1 || (*s.live)[0].Item != current {
+		t.Fatalf("after previous back live = %v", *s.live)
 	}
 }
 

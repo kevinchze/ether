@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -24,6 +25,31 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request) {
 		r = r.Clone(r.Context())
 		r.URL.Path, r.URL.RawPath = path, ""
 		parts = strings.SplitN(path, "/", 6)
+	}
+	session, resource := parts[3], parts[5]
+	// The address a player keeps for an episode it left names the retired
+	// session. Its master read opens that episode again, as a
+	// credential-less file's read does, and serves the new session.
+	if r.Method == http.MethodGet && resource == "master.m3u8" && i.anon != nil {
+		if entry, ok := i.anon.entryBySession(i.peerAddr(r), session); ok && entry.superseded && entry.plan != nil {
+			if _, _, live := i.liveAnonymousSession(r, entry); !live {
+				if mediaPath, opened := i.openDeferredHLS(r, i.peerAddr(r), entry.item, nil, frontend.Device{}); opened {
+					forward := r.Clone(r.Context())
+					forward.URL.Path, forward.URL.RawPath = mediaPath, ""
+					i.serveSessionMedia(w, forward)
+					return
+				}
+			}
+		}
+	}
+	if r.Method == http.MethodGet && hlsMediaResource(resource) && i.anon != nil {
+		tracked := &hlsReadWriter{ResponseWriter: w}
+		w = tracked
+		defer func() {
+			if tracked.status >= 200 && tracked.status < 300 {
+				i.anon.noteHLSRead(i.peerAddr(r), session)
+			}
+		}()
 	}
 	prefix := requestRedirectPrefix(r, i.host.Origin)
 	base := url.URL{Path: clientnet.RedirectPath(prefix, "", r.URL.Path)}
