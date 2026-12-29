@@ -37,14 +37,17 @@ type playbackRequest struct {
 	MaxHeight           int                `json:"MaxHeight"`
 	ExplicitMaxBitrate  bool               `json:"-"`
 	RequestedMaxBitrate int                `json:"-"`
-	IsPlayback          *bool              `json:"IsPlayback"`
-	AutoOpenLiveStream  *bool              `json:"AutoOpenLiveStream"`
-	EnableDirectPlay    *bool              `json:"EnableDirectPlay"`
-	EnableDirectStream  *bool              `json:"EnableDirectStream"`
-	EnableTranscoding   *bool              `json:"EnableTranscoding"`
-	StartTimeTicks      int64              `json:"StartTimeTicks"`
-	AudioStreamIndex    *int               `json:"AudioStreamIndex"`
-	SubtitleStreamIndex *int               `json:"SubtitleStreamIndex"`
+	// ProfileMaxBitrate is the sent profile's own maximum, before a
+	// per-request limit lowers it.
+	ProfileMaxBitrate   int   `json:"-"`
+	IsPlayback          *bool `json:"IsPlayback"`
+	AutoOpenLiveStream  *bool `json:"AutoOpenLiveStream"`
+	EnableDirectPlay    *bool `json:"EnableDirectPlay"`
+	EnableDirectStream  *bool `json:"EnableDirectStream"`
+	EnableTranscoding   *bool `json:"EnableTranscoding"`
+	StartTimeTicks      int64 `json:"StartTimeTicks"`
+	AudioStreamIndex    *int  `json:"AudioStreamIndex"`
+	SubtitleStreamIndex *int  `json:"SubtitleStreamIndex"`
 	// SubtitleIndexQuoted marks a SubtitleStreamIndex posted as a string,
 	// the way Jellyfin Web copies its subtitle menu's value.
 	SubtitleIndexQuoted bool `json:"-"`
@@ -142,6 +145,7 @@ func (p *playbackRequest) UnmarshalJSON(data []byte) error {
 	// Jellyfin's PlaybackInfoDto carries the player's quality choice as its
 	// own MaxStreamingBitrate; Jellyfin Web leaves the device profile's at the
 	// device maximum. The lower of the two is the limit, as with the query.
+	p.ProfileMaxBitrate = p.DeviceProfile.MaxStreamingBitrate
 	if limit := int64(raw.MaxStreamingBitrate); limit > 0 && limit <= 1<<31-1 {
 		p.ExplicitMaxBitrate = true
 		p.RequestedMaxBitrate = int(limit)
@@ -536,7 +540,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	// A queue prefetch from a device playing another title is answered from
 	// the plan alone; its stream opens the session when the player gets to it.
 	queued := false
-	if playback && channel == "" && !infuseCapped && i.deferQueuedPlayback(r, v, dev, key) {
+	// The HLS neighbour deferral is Findroid's, the one app whose queue
+	// prefetch is proven; every other app opens at once, as before.
+	if playback && channel == "" && !infuseCapped && (i.deferQueuedPlayback(r, v, dev, key) ||
+		(strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") &&
+			plainNeighbourAsk(r, body, wireID, versionFromItem) && i.deferHLSNeighbour(r, v, dev, key))) {
 		playback, queued = false, true
 	}
 	timings.playback = playback
@@ -764,6 +772,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		capability.Client.PreferredSourceHeight = opts.MaxHeight
 	}
 	planBase := frontend.PlanRequest{Viewer: v, Device: dev, Protocol: i.protocol, Item: key, Channel: channel, Version: version, ResolvedRelease: resolvedRelease, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: intent}
+	if channel == "" && strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") {
+		// The one record for this signed-in Findroid device is written
+		// at its signed-in questions.
+		i.deferred.update(v, dev, credential, planBase)
+	}
 	planCtx := r.Context()
 	if playback && channel == "" {
 		planCtx = frontend.WithPlaybackRequestTime(frontend.WithPlaybackDelivery(planCtx), requested)
@@ -896,12 +909,39 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	playID := ""
-	if queued {
+	findroidHLS := queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" &&
+		strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid")
+	if queued && !findroidHLS {
 		i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
 	}
 	if !playback && channel == "" && !interleaveRemux && (opts.DirectPlay || opts.DirectStream) {
 		if path := i.lazySourceURL(r, credential, planBase); path != "" {
 			source["Path"] = path
+		}
+	}
+	if findroidHLS {
+		// A deferred neighbour has no session yet, but its answer must
+		// still name the address that opens it: the device record's
+		// address for this episode, whose first read opens it under
+		// the record. The lazy file address above would be taken for
+		// a plain file. What belongs to this episode alone — version
+		// and asked track numbers — rides in the address under its
+		// hash; the position is taken from the saved place at open.
+		if rec := i.deferred.get(v.ID, dev.ID); rec != nil {
+			ep := deferredEpisode{version: version, audio: intent.AudioOrdinal, subtitle: intent.SubtitleOrdinal}
+			address := "/Videos/" + ids.RatingKeyGUID(key) + "/master.m3u8?" + i.deferred.deferredQuery(rec, key, ep)
+			source["TranscodingUrl"] = address
+			source["TranscodingSubProtocol"] = "hls"
+			source["SupportsTranscoding"] = true
+			delete(source, "Path")
+			if plan.Media.Video() != nil {
+				source["Protocol"] = "Http"
+				source["SupportsDirectPlay"] = false
+				source["SupportsDirectStream"] = false
+				if base := i.verifiedMediaBase(r); base != "" {
+					source["Path"] = base + address
+				}
+			}
 		}
 	}
 	if playback {
@@ -2463,6 +2503,23 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 	if sessionID == "" && channel == "" && name == "universal" {
 		i.serveUniversalAudio(w, r, viewer, access, key, version, detailSource, expectedETag)
 		return
+	}
+	if sessionID == "" && !explicitSession && channel == "" && format == frontend.StreamHLS && r.Method == http.MethodGet {
+		if tokens := route.Query(r.URL.Query(), deferredTokenParam); len(tokens) > 0 {
+			if len(tokens) != 1 || !i.serveDeferredAddress(w, r, key, tokens[0], viewer, access.Device) {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if rec := i.deferred.get(viewer.ID, access.Device.ID); rec != nil {
+			if url, opened := i.openDeferredRecord(r, rec, key, deferredEpisodeOf(r)); opened &&
+				i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true) {
+				return
+			}
+		}
+		if i.reopenDeferredHLS(w, r, i.peerAddr(r), key, viewer, access.Device) {
+			return
+		}
 	}
 	if sessionID == "" {
 		http.NotFound(w, r)

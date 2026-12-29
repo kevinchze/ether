@@ -53,9 +53,12 @@ type anonEntry struct {
 	// per device, so those later opens retire the playing title's session.
 	superseded bool
 	// served is when a stream was last served from this entry.
-	served  time.Time
-	expires time.Time
-	seq     uint64
+	served time.Time
+	// servedHLS marks a served time earned by an HLS playlist or piece,
+	// the reads that prove a converted title is the one playing.
+	servedHLS bool
+	expires   time.Time
+	seq       uint64
 }
 
 // anonIndex is a bounded, per-instance map from (peer, item) to the most
@@ -67,6 +70,10 @@ type anonIndex struct {
 	// reopen serialises reopening superseded sessions, so the parallel
 	// ranged GETs of one player open one session, not one each.
 	reopen sync.Mutex
+	// deferred serialises opening deferred Findroid neighbours. It is
+	// its own lock: a slow Findroid plan must never hold another app's
+	// reopen.
+	deferred sync.Mutex
 }
 
 type anonKey struct {
@@ -105,13 +112,43 @@ func (x *anonIndex) remember(e anonEntry) {
 	}
 	kept := x.entries[key][:0]
 	for _, existing := range x.entries[key] {
-		if existing.channel == e.channel && existing.version == e.version && existing.detailSrc == e.detailSrc {
+		if existing.channel != e.channel || existing.version != e.version || existing.detailSrc != e.detailSrc {
+			kept = append(kept, existing)
 			continue
 		}
-		kept = append(kept, existing)
+		if !findroidEntry(existing) {
+			// Every other app replaces as it always has, other people's
+			// notes included.
+			continue
+		}
+		if e.device.ID != "" && !sameAnonDevice(existing, e) {
+			kept = append(kept, existing)
+			continue
+		}
+		// Same viewer, device and source shape. For Findroid a deferred
+		// note does not erase the session a kept address still names,
+		// and a new session keeps the old one, marked retired, for that
+		// address; lookup still wins for the newest. A session replaces
+		// its own deferred note, and a deferred note replaces an older
+		// one. Every other app replaces as it always has.
+		if findroidEntry(existing) && e.sessionID == "" && existing.sessionID != "" {
+			kept = append(kept, existing)
+			continue
+		}
+		if findroidEntry(existing) && e.sessionID != "" && existing.sessionID != "" && existing.sessionID != e.sessionID {
+			existing.superseded = true
+			kept = append(kept, existing)
+			continue
+		}
 	}
 	x.entries[key] = append(kept, e)
 	x.trimLocked()
+}
+
+// findroidEntry reports whether a note belongs to Findroid, the one app
+// the HLS neighbour rule applies to.
+func findroidEntry(e anonEntry) bool {
+	return strings.EqualFold(strings.TrimSpace(e.device.Client), "Findroid")
 }
 
 func sameAnonDevice(a, b anonEntry) bool {
@@ -160,10 +197,17 @@ func (x *anonIndex) touch(peer netip.Addr, item frontend.RatingKey, seq uint64) 
 const anonStreamingWindow = 30 * time.Second
 
 // streamingOther reports whether the viewer's device on this peer is playing
-// another item through a credential-less stream right now.
+// another item through a credential-less stream right now. A title read
+// over HLS is not this: its neighbours go through deferHLSNeighbour.
 func (x *anonIndex) streamingOther(peer netip.Addr, viewerID int64, deviceID string, item frontend.RatingKey) bool {
+	e, ok := x.playingOther(peer, viewerID, deviceID, item)
+	return ok && !e.servedHLS
+}
+
+// playingOther is the entry of the other item the device is reading now.
+func (x *anonIndex) playingOther(peer netip.Addr, viewerID int64, deviceID string, item frontend.RatingKey) (anonEntry, bool) {
 	if !peer.IsValid() || deviceID == "" {
-		return false
+		return anonEntry{}, false
 	}
 	now := time.Now()
 	x.mu.Lock()
@@ -174,11 +218,54 @@ func (x *anonIndex) streamingOther(peer netip.Addr, viewerID int64, deviceID str
 		}
 		for _, e := range list {
 			if e.viewer.ID == viewerID && e.device.ID == deviceID && !e.superseded && e.sessionID != "" && now.Sub(e.served) < anonStreamingWindow {
-				return true
+				return e, true
 			}
 		}
 	}
-	return false
+	return anonEntry{}, false
+}
+
+// noteHLSRead records a successful read of a session's own HLS playlist or
+// piece. The device belongs to what it reads: this, not a PlaybackInfo,
+// is what makes a converted title the playing one.
+func (x *anonIndex) noteHLSRead(peer netip.Addr, sessionID string) {
+	if !peer.IsValid() || sessionID == "" {
+		return
+	}
+	now := time.Now()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(now)
+	var playing *anonEntry
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for idx := range list {
+			if list[idx].sessionID == sessionID && !list[idx].superseded && findroidEntry(list[idx]) {
+				list[idx].served = now
+				list[idx].servedHLS = true
+				list[idx].expires = now.Add(anonSessionTTL)
+				playing = &list[idx]
+			}
+		}
+	}
+	if playing == nil {
+		return
+	}
+	// Pieces arriving prove the play as progress reports do: the
+	// device's other windows on this peer, its deferred neighbours
+	// among them, last as long as the play does.
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for idx := range list {
+			if list[idx].viewer.ID == playing.viewer.ID && list[idx].device.ID == playing.device.ID {
+				list[idx].expires = now.Add(anonSessionTTL)
+			}
+		}
+	}
 }
 
 // forget drops a peer's windows for an item its viewer stopped, so a stopped
@@ -202,6 +289,30 @@ func (x *anonIndex) forget(peer netip.Addr, item frontend.RatingKey, viewerID in
 	} else {
 		x.entries[key] = kept
 	}
+}
+
+// lookupFor returns the newest unexpired entry for one viewer and
+// device on a peer and item: a home's shared outside address holds
+// several people's notes for the same episode.
+func (x *anonIndex) lookupFor(peer netip.Addr, item frontend.RatingKey, viewerID int64, deviceID string) (anonEntry, bool) {
+	if !peer.IsValid() || item == 0 {
+		return anonEntry{}, false
+	}
+	now := time.Now()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(now)
+	var best anonEntry
+	found := false
+	for _, e := range x.entries[anonKey{peer: peer, item: item}] {
+		if e.viewer.ID != viewerID || e.device.ID != deviceID || !e.expires.After(now) {
+			continue
+		}
+		if !found || e.seq > best.seq {
+			best, found = e, true
+		}
+	}
+	return best, found
 }
 
 // lookup returns the newest unexpired entry for a peer and item.
@@ -341,6 +452,76 @@ func (i *instance) deferQueuedPlayback(r *http.Request, viewer *frontend.Viewer,
 	return i.anon.streamingOther(i.peerAddr(r), viewer.ID, device.ID, item)
 }
 
+// explicitBitrateChoice is the neighbour rule's own bitrate test: a
+// per-request limit below the profile's own maximum as sent. It is not
+// ExplicitMaxBitrate, which counts any limit the app sends on purpose.
+func explicitBitrateChoice(body playbackRequest) bool {
+	return body.RequestedMaxBitrate > 0 &&
+		(body.ProfileMaxBitrate == 0 || body.RequestedMaxBitrate < body.ProfileMaxBitrate)
+}
+
+// plainNeighbourAsk reports whether a PlaybackInfo carries nothing a
+// person picked: no session retry, no track index, no version, and no
+// bitrate limit below the profile's own maximum. A queue built by the
+// player asks plainly; a track or quality change does not.
+func plainNeighbourAsk(r *http.Request, body playbackRequest, wireID, versionFromItem string) bool {
+	if body.PlaySessionId != "" || body.LiveStreamId != "" || body.AudioStreamIndex != nil || body.SubtitleStreamIndex != nil || explicitBitrateChoice(body) || versionFromItem != "" {
+		return false
+	}
+	for _, name := range []string{"AudioStreamIndex", "SubtitleStreamIndex", "PlaySessionId", "LiveStreamId"} {
+		if values := route.Query(r.URL.Query(), name); len(values) != 0 {
+			return false
+		}
+	}
+	for _, source := range append([]string{body.MediaSourceId}, route.Query(r.URL.Query(), "MediaSourceId")...) {
+		if source != "" && !strings.EqualFold(source, wireID) {
+			return false
+		}
+	}
+	return true
+}
+
+// deferHLSNeighbour reports whether this PlaybackInfo is a plain ask for
+// the episode beside the converted one the device is reading now. Such
+// an ask is answered from the plan alone, as a credential-less queue
+// prefetch is; its first HLS read opens the session then.
+func (i *instance) deferHLSNeighbour(r *http.Request, viewer *frontend.Viewer, device frontend.Device, item frontend.RatingKey) bool {
+	if i.anon == nil || viewer == nil || item == 0 || i.host.Experience == nil {
+		return false
+	}
+	playing, ok := i.anon.playingOther(i.peerAddr(r), viewer.ID, device.ID, item)
+	if !ok || !playing.servedHLS {
+		return false
+	}
+	current, ok := i.storedListTitle(r, viewer, playing.item)
+	if !ok {
+		return false
+	}
+	candidate, ok := i.storedListTitle(r, viewer, item)
+	if !ok {
+		return false
+	}
+	show := parentShowKey(current)
+	if show == 0 || show != parentShowKey(candidate) || current.Type != frontend.TypeEpisode || candidate.Type != frontend.TypeEpisode {
+		return false
+	}
+	page, err := i.host.Experience.Children(r.Context(), viewer, device, show,
+		frontend.ItemQuery{Recursive: true, Types: []frontend.MediaType{frontend.TypeEpisode}, AdjacentTo: playing.item})
+	if err != nil {
+		return false
+	}
+	for _, neighbour := range page.Items {
+		if neighbour.Key == item {
+			return true
+		}
+	}
+	return false
+}
+
+// deferredTokenParam is the query name carrying a deferred neighbour's
+// mark in the address its answer names.
+const deferredTokenParam = "etherDeferred"
+
 // rememberQueuedPlayback records a deferred queue entry: no session yet, and
 // the plan request its stream opens one from.
 func (i *instance) rememberQueuedPlayback(r *http.Request, viewer *frontend.Viewer, item frontend.RatingKey, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest) {
@@ -448,6 +629,147 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	return entry, access, sessions, live
 }
 
+// entryBySession finds a peer's entry by the session it was opened under.
+func (x *anonIndex) entryBySession(peer netip.Addr, sessionID string) (anonEntry, bool) {
+	if !peer.IsValid() || sessionID == "" {
+		return anonEntry{}, false
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(time.Now())
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for _, e := range list {
+			if e.sessionID == sessionID {
+				return e, true
+			}
+		}
+	}
+	return anonEntry{}, false
+}
+
+// openDeferredHLS opens a deferred neighbour at its first HLS read, or
+// reopens one whose session a later open on the device retired. The ask
+// is planned and opened then, as an ordinary play, so permission is
+// checked as it stands at the read and the title left behind keeps its
+// place. The reopen lock covers plan, open and note only; serving is
+// the caller's, after it. The note takes the session id only once its
+// stream has started, so a failed first read leaves the note as it was.
+// A second first read finds that session live and is served from it.
+// want, when given, is the note a by-session lookup already found: the
+// reopen works on that person's and device's note, never on the newest
+// note somebody else at the same address holds for the same episode.
+func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device, want *anonEntry) (string, bool) {
+	if i.anon == nil || i.host.Sessions == nil {
+		return "", false
+	}
+	if want != nil && viewer != nil && (want.viewer.ID != viewer.ID || want.device.ID != device.ID) {
+		return "", false
+	}
+	if want != nil && viewer == nil {
+		stored := want.viewer
+		viewer, device = &stored, want.device
+	}
+	selectEntry := func() (anonEntry, bool) {
+		if want != nil {
+			return i.anon.lookupFor(peer, key, want.viewer.ID, want.device.ID)
+		}
+		if viewer != nil {
+			return i.anon.lookupFor(peer, key, viewer.ID, device.ID)
+		}
+		return i.anon.lookup(peer, key)
+	}
+	// Nothing here for any other app: the deferred lock is taken only
+	// once the note is known to be Findroid's, and it is never the
+	// shared reopen lock another app's direct reopen waits on.
+	if peek, found := selectEntry(); !found || peek.plan == nil || peek.channel != "" || !findroidEntry(peek) {
+		return "", false
+	}
+	i.anon.deferred.Lock()
+	defer i.anon.deferred.Unlock()
+	entry, ok := selectEntry()
+	if !ok || entry.plan == nil || entry.channel != "" || !findroidEntry(entry) {
+		return "", false
+	}
+	if viewer == nil {
+		stored := entry.viewer
+		viewer, device = &stored, entry.device
+	}
+	if entry.viewer.ID != viewer.ID || entry.device.ID == "" || entry.device.ID != device.ID {
+		return "", false
+	}
+	if entry.sessionID != "" {
+		if _, sessions, live := i.liveAnonymousSession(r, entry); live {
+			for _, session := range sessions {
+				if session.ID == entry.sessionID && session.MediaPath != "" {
+					return session.MediaPath, true
+				}
+			}
+			return "", false
+		}
+		if !entry.superseded {
+			return "", false
+		}
+	}
+	if _, ok := i.authorizePlaybackItem(r, viewer, key); !ok {
+		return "", false
+	}
+	request := *entry.plan
+	request.Viewer = viewer
+	request.Device = device
+	request.Intent.Estimate = false
+	request.Intent.ViewerPlay = true
+	request.Intent.Queued = false
+	plan, err := i.host.Sessions.Plan(frontend.WithPlaybackDelivery(r.Context()), request)
+	if err != nil || plan.Estimated {
+		return "", false
+	}
+	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: i.protocol, PlanID: plan.ID, Viewer: viewer, Device: device})
+	if err != nil {
+		return "", false
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: i.protocol}
+	url, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamHLS, Position: request.Intent.Position, FullTimeline: true})
+	if err != nil {
+		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		return "", false
+	}
+	i.rememberAnonymousSession(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request)
+	return url, true
+}
+
+// reopenDeferredHLS serves a deferred neighbour's first HLS read from
+// the session openDeferredHLS opened for it.
+func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
+	url, ok := i.openDeferredHLS(r, peer, key, viewer, device, nil)
+	if !ok {
+		return false
+	}
+	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
+}
+
+// reopenRetiredHLSMaster opens the episode a kept master address names
+// when its session has been retired by a later open on the device.
+// Findroid only: for every other app the retired address answers as it
+// always has.
+func (i *instance) reopenRetiredHLSMaster(r *http.Request, session string) (string, anonEntry, bool) {
+	if i.anon == nil {
+		return "", anonEntry{}, false
+	}
+	peer := i.peerAddr(r)
+	entry, ok := i.anon.entryBySession(peer, session)
+	if !ok || !entry.superseded || entry.plan == nil || !findroidEntry(entry) {
+		return "", anonEntry{}, false
+	}
+	if _, _, live := i.liveAnonymousSession(r, entry); live {
+		return "", anonEntry{}, false
+	}
+	mediaPath, opened := i.openDeferredHLS(r, peer, entry.item, nil, frontend.Device{}, &entry)
+	return mediaPath, entry, opened
+}
+
 // serveAnonymousStream answers a credential-less stream alias by matching a
 // session an authenticated viewer recently opened from the same peer for the
 // same item. It reports whether it wrote a response; the caller keeps the
@@ -470,6 +792,12 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 	default:
 		return false
 	}
+	if tokens := route.Query(r.URL.Query(), deferredTokenParam); len(tokens) > 0 {
+		if format != frontend.StreamHLS || r.Method != http.MethodGet || len(tokens) != 1 {
+			return false
+		}
+		return i.serveDeferredAddress(w, r, key, tokens[0], nil, frontend.Device{})
+	}
 	peer := i.peerAddr(r)
 	entry, ok := i.anon.lookup(peer, key)
 	if !ok {
@@ -488,6 +816,14 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 		if sourceIDs[0] != entry.sourceID && !sameVersionHandle(sourceIDs[0], entry.version) && !sameVersionHandle(sourceIDs[0], entry.detailSrc) {
 			return false
 		}
+	}
+	if format == frontend.StreamHLS && (entry.sessionID == "" || entry.superseded) && r.Method == http.MethodGet &&
+		findroidEntry(entry) && entry.plan != nil {
+		// A Findroid note whose open failed is final for this read: no
+		// second plan and open through the direct-file path. The note
+		// itself is unchanged, so the next read can try again. Every
+		// other app takes its original path below untouched.
+		return i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{})
 	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {

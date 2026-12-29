@@ -23,6 +23,42 @@ const (
 	videoHLSResource = "MediaResource"
 )
 
+// hlsMediaResource reports whether an HLS resource is a playlist or a
+// media piece, as opposed to a subtitle, trickplay or image side file.
+func hlsMediaResource(resource string) bool {
+	lower := strings.ToLower(resource)
+	if strings.Contains(lower, "subtitle") || strings.Contains(lower, "trickplay") {
+		return false
+	}
+	switch path.Ext(lower) {
+	case ".m3u8", ".ts", ".m4s", ".mp4", ".m4a", ".aac":
+		return true
+	}
+	return false
+}
+
+// hlsReadWriter records the final status of one HLS serve.
+type hlsReadWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *hlsReadWriter) WriteHeader(code int) {
+	if code >= 200 && w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *hlsReadWriter) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *hlsReadWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func splitVideoMedia(value string) (session, grant, resource string, ok bool) {
 	session, rest, _ := strings.Cut(value, "/")
 	grant, resource, _ = strings.Cut(rest, "/")
@@ -150,9 +186,29 @@ func (i *instance) serveAliasVideoHLS(w http.ResponseWriter, r *http.Request, it
 }
 
 func (i *instance) serveScopedVideoHLS(w http.ResponseWriter, r *http.Request, item, session, grant, resource string, query url.Values, legacy bool) {
+	if r.Method == http.MethodGet && hlsMediaResource(resource) {
+		tracked := &hlsReadWriter{ResponseWriter: w}
+		w = tracked
+		defer func() {
+			if tracked.status >= 200 && tracked.status < 300 && i.anon != nil {
+				i.anon.noteHLSRead(i.peerAddr(r), session)
+			}
+		}()
+	}
 	if !legacy {
 		if path := i.introMediaPath(r, item, session, grant, resource); path != "" {
 			session, grant, resource, _ = splitVideoMedia(strings.TrimPrefix(path, "/sessions/media/"))
+		}
+	}
+	// The address a player keeps for an episode it left names the retired
+	// session. Its master read opens that episode again, as a
+	// credential-less file's read does, and serves the new session.
+	if r.Method == http.MethodGet && resource == "master.m3u8" {
+		if mediaPath, entry, opened := i.reopenRetiredHLSMaster(r, session); opened {
+			if newSession, newGrant, _, valid := splitVideoMedia(strings.TrimPrefix(mediaPath, "/sessions/media/")); valid {
+				i.serveScopedVideoHLS(w, r, ids.RatingKeyGUID(entry.item), newSession, newGrant, resource, query, legacy)
+				return
+			}
 		}
 	}
 	// Carry the item through the broker's media delivery hop.
