@@ -148,7 +148,7 @@ func (p *passthroughProducer) takeSteady() bool {
 	p.ingest.passthrough = false
 	p.ingest.pluginInput = false
 	p.ingest.seed, p.ingest.seedBase = nil, nil
-	p.ingest.rebase(&steadyOrigin{feed: feed})
+	p.ingest.rebase(&steadyOrigin{feed: feed, tl: p.tl})
 	p.log.Warn("owned passthrough handed off to Steady", "evidence", class)
 	return true
 }

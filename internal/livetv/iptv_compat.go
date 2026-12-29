@@ -135,8 +135,20 @@ func (s *Service) startIPTVRelay(ctx context.Context, ss *session, info core.Med
 		}
 	}
 	started := time.Now()
-	s.sessionLog(ss).Info("live playback path selected", "path", string(dec.Kind), "decision", dec.Reason, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec)
+	copied, reason := dec, dec.Reason
+	if dec.VideoCopy && s.convertsTorn(ss, info) {
+		if next, ok := s.reencoded(info, relayCaps(ss.caps), dec); ok {
+			dec, reason = next, "its last two starts were torn"
+		}
+	}
+	s.sessionLog(ss).Info("live playback path selected", "path", string(dec.Kind), "decision", reason, "video_copy", dec.VideoCopy, "audio_copy", dec.AudioCopy, "container", dec.Container, "video_codec", dec.VideoCodec, "audio_codec", dec.AudioCodec)
 	lease, err := s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
+	if err != nil && copied.VideoCopy && !dec.VideoCopy && ctx.Err() == nil {
+		// The app can take the picture as it is.
+		s.sessionLog(ss).Info("live relay copies the picture", append([]any{"reason", "the encoder didn't start"}, Diagnose("relay_start", err).LogAttrs()...)...)
+		dec = copied
+		lease, err = s.startOwnedRelay(ctx, ss, info, relayCaps(ss.caps), dec, cut)
+	}
 	if err != nil {
 		return Diagnose("relay_start", err)
 	}

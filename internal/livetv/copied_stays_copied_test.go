@@ -429,9 +429,9 @@ type decoderAt struct {
 
 func (d *decoderAt) FFmpegPath() string { return d.path }
 
-// Damage in one segment changes nothing. Only a picture that stays broken for
-// three in a row, and as long as three targets, ends the copy.
-func TestOnlyAPictureThatStaysBrokenEndsACopy(t *testing.T) {
+// brokenIfBad stands in for ffmpeg: its decoder finds damage in a piece that says "bad".
+func brokenIfBad(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in for ffmpeg is a shell script")
 	}
@@ -439,6 +439,13 @@ func TestOnlyAPictureThatStaysBrokenEndsACopy(t *testing.T) {
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif grep -q bad; then echo 'error while decoding MB 1 1' >&2; echo 'error while decoding MB 2 2' >&2; fi\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	return bin
+}
+
+// Damage in one segment changes nothing. Only a picture that stays broken for
+// three in a row, and as long as three targets, ends the copy.
+func TestOnlyAPictureThatStaysBrokenEndsACopy(t *testing.T) {
+	bin := brokenIfBad(t)
 	s := testService(t, Options{Transcoder: &decoderAt{path: bin}})
 	ss := &session{ctx: t.Context(), info: SessionInfo{ID: "damage", Channel: Channel{ID: "c"}}, inputSource: StreamSource{ID: "src"}}
 	info := core.MediaInfo{Container: "mpegts", Streams: []core.StreamInfo{{Type: "video", Codec: "h264"}}}

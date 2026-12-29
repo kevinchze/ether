@@ -163,7 +163,7 @@ func (s *Service) screenStyle(c Channel, offair bool) string {
 // Standard IPTV channels copy or remux by default and only escalate to Steady
 // when the viewer cannot decode the source video, the owner opts in (force
 // transcode, rock-solid reserve, or station look), or a shared Steady broadcast
-// is already active. What went wrong in an earlier start says nothing here.
+// is already active. For what the source did before see startsUnsound.
 func (s *Service) preferSteadyAtTune(c Channel, key broadcastKey) bool {
 	if c.Kind != "iptv" {
 		return true
@@ -495,7 +495,7 @@ func (s *Service) startBroadcastAttempt(ctx context.Context, ss *session, failed
 				format, full = running.format, running.steadyBitrate
 				break
 			}
-			if !watching && !s.preferSteadyAtTune(c, key) {
+			if !watching && !s.preferSteadyAtTune(c, key) && !s.startsUnsound(ss, c) {
 				s.sessionLog(ss).Debug("live steady deferred", "reason", steadyRefusedCopy)
 				return nil, refuse(steadyRefusedCopy, "direct copy preferred")
 			}

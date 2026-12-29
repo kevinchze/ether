@@ -47,6 +47,8 @@ type ownedTimeline struct {
 	// Relay recovery must finish within a tune budget after media runs out.
 	stopRecovery   context.CancelFunc
 	recoverySince  time.Time
+	pictureUntil   time.Time  // when the listed picture, reconnect screens aside, is through
+	viewedAt       time.Time  // until when a viewer had something to see at its last fetch
 	lastRetry      time.Time  // start of the latest reopen since the last picture
 	recoveryFailed *TuneError // retained after the producer shuts down
 
@@ -915,6 +917,30 @@ func (t *ownedTimeline) silentFor() time.Duration {
 	return t.now().Sub(t.recoverySince)
 }
 
+// dry is how long all the picture listed so far has been through.
+func (t *ownedTimeline) dry() time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pictureUntil.IsZero() {
+		return 0
+	}
+	return t.now().Sub(t.pictureUntil)
+}
+
+// watched reports a viewer that was still there when what it could fetch was through. One
+// that has a long burst of the provider to show asks for nothing in the meantime.
+func (t *ownedTimeline) watched() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.now().Sub(t.viewedAt) < viewerThere
+}
+
+func (t *ownedTimeline) viewed() {
+	t.mu.Lock()
+	t.viewedAt = later(t.now(), t.pictureUntil)
+	t.mu.Unlock()
+}
+
 func (t *ownedTimeline) noteInputFailure() {
 	t.mu.Lock()
 	t.inputFailed = true
@@ -940,6 +966,7 @@ func (t *ownedTimeline) publishLocked(seg *ownedSegment, at time.Time) {
 	if !seg.slate {
 		t.lastRetry = time.Time{}
 		t.recoverySince = time.Time{}
+		t.pictureUntil = later(t.pictureUntil, at).Add(seg.dur)
 	}
 	if len(t.window) == 0 && len(t.history) == 0 {
 		seg.disc = false

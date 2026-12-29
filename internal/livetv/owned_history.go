@@ -13,8 +13,8 @@ import (
 )
 
 // What a source's history tells the owner, how long a copy's pieces are, and the
-// mid-session hand-off of a Direct relay to Steady. The history converts no start:
-// every start copies what the viewer can take, and what breaks in it converts it.
+// mid-session hand-off of a Direct relay to Steady. Every start copies what the viewer can
+// take, and what breaks in it converts it. Only unsound_source.go converts a start.
 
 const (
 	// historyDamagePerHour is the damage rate at which source reports speak of damage.
@@ -322,7 +322,7 @@ func (p *relayProducer) takeSteady(ctx context.Context) bool {
 	p.escalated = true
 	p.dec.VideoCopy, p.dec.Container = false, transcode.ContainerMPEGTS
 	p.startedAt = time.Now()
-	p.ingest.rebase(&steadyOrigin{feed: feed})
+	p.ingest.rebase(&steadyOrigin{feed: feed, tl: p.tl})
 	p.tl.splice(true)
 	p.mu.Unlock()
 	if oldCancel != nil {
@@ -338,11 +338,17 @@ func (p *relayProducer) takeSteady(ctx context.Context) bool {
 }
 
 // steadyOrigin reads a Steady hand-off feed as an ingest origin.
-type steadyOrigin struct{ feed SteadyFeed }
+type steadyOrigin struct {
+	feed SteadyFeed
+	tl   *ownedTimeline // that shows it
+}
 
 func (o *steadyOrigin) label() string { return "steady" }
 
 func (o *steadyOrigin) media(ctx context.Context) ([]byte, *url.URL, error) {
+	if f, ok := o.feed.(*steadyFeed); ok && o.tl.watched() {
+		f.lease.viewed()
+	}
 	b, err := o.feed.Playlist(ctx)
 	if err != nil {
 		return nil, nil, err

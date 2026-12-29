@@ -153,6 +153,12 @@ type relayProducer struct {
 	// torn is how often packets of the picture had been missing in the input at the last
 	// piece (run loop only).
 	torn int64
+	// opening is what this start has shown of its source.
+	opening tornStart
+	// silence is the same for what its provider left out (run loop only). silentAgain asks
+	// for the shared encoder as soon as the provider sends again.
+	silence     silenceWatch
+	silentAgain bool
 	// description is the last one (sequence and picture headers) the copied stream brought.
 	// Pieces that bring none of their own are judged with it.
 	description []byte
@@ -867,7 +873,7 @@ func (p *relayProducer) accept(seg *ownedSegment) bool {
 			return false
 		}
 	}
-	torn := p.tornSince()
+	torn, mark := p.tornSince()
 	if copyMode && !p.copyFirst && !p.damaged.Load() && p.s != nil {
 		var damaged bool
 		var detail string
@@ -881,8 +887,11 @@ func (p *relayProducer) accept(seg *ownedSegment) bool {
 		if missing {
 			damaged, detail = true, "packets of the picture were missing in the input"
 		}
+		channel, src := p.playing()
+		p.opening.piece(sourceHealthKey(channel, src), seg.dur, p.tl.watched(), damaged, torn, mark)
 		if !damaged {
 			p.badSegments, p.badMedia = 0, 0
+			p.noteSoundStart(channel, src)
 		} else {
 			// A connection can join mid-GOP, ahead of the parameter sets.
 			// Give subsequent opening cuts a chance before escalating.
@@ -914,6 +923,7 @@ func (p *relayProducer) accept(seg *ownedSegment) bool {
 				if rests {
 					p.badSegments, p.badMedia = 0, 0
 				} else {
+					p.noteTornStart(channel, src)
 					p.damaged.Store(true)
 					if !missing {
 						return false
@@ -1178,7 +1188,7 @@ func (p *relayProducer) run(ctx context.Context) {
 		p.mu.Lock()
 		last, escalated, copyMode := p.progress, p.escalated, p.dec.VideoCopy
 		mediaTimedCopy := p.usesRelayCopyChunks(p.info, p.dec)
-		reformat, reopened := p.reformat, p.reopened
+		reformat, reopened, producer := p.reformat, p.reopened, p.gen
 		cut, droppedSkewed := p.cut, p.droppedSkewed
 		p.mu.Unlock()
 		td := p.tl.targetDuration()
@@ -1261,6 +1271,20 @@ func (p *relayProducer) run(ctx context.Context) {
 		if started && copyMode && !p.copyFirst && !escalated {
 			next = p.nextPiece()
 		}
+		channelID, src := p.playing()
+		silent := false
+		if healthy && started && copyMode && p.tl.watched() {
+			silent = p.silence.seen(sourceHealthKey(channelID, src), producer, p.tl.dry(), h, now)
+			p.silence.clear(p.s, channelID, src, now)
+		}
+		if silent && !p.copyFirst && !(backups.ready(now) && p.hasBackup()) && p.silence.count(p.s, channelID, src, now) {
+			p.silentAgain = true
+		}
+		if p.silentAgain && !flowing.IsZero() {
+			// The second time in a while: the shared encoder has a picture for the next.
+			p.silentAgain = false
+			p.wantSteady(ctx, "silence")
+		}
 		switch {
 		case g.copyInputFailingOver():
 			p.recover(ctx, "shared input switching to a backup")
@@ -1309,13 +1333,15 @@ func (p *relayProducer) run(ctx context.Context) {
 			// The tap gave up on this source: fail over now, not after
 			// the deadline (a healthy backup should show within ~3 s).
 			p.recover(ctx, "input failed")
-		case healthy && (h.Stalled || h.Stalls > stalls) && !cold && since > p.tl.lastSegmentDuration() && p.tl.depth() < td && backups.ready(now) && p.hasBackup():
+		case healthy && (silent || h.Stalled || h.Stalls > stalls) && !cold && since > p.tl.lastSegmentDuration() && p.tl.depth() < td && backups.ready(now) && p.hasBackup():
 			// The tap's same-source reconnects already run; with a backup
 			// at hand the next rung starts now, while the client still
 			// plays its buffer, not after the deadline. A reconnect that has
 			// just won brings no segment before its next keyframe, and the
 			// input may stop again: the backup goes first then, too. While
-			// none would open, the input that plays keeps its connection.
+			// none would open, the input that plays keeps its connection. A provider that
+			// sends in bursts has a long time to be stalled: a viewer with nothing left
+			// to see does not wait for it.
 			g.notifyCopyInputFailover()
 			input := p.inputID()
 			p.recover(ctx, "input stalled, backup available")
@@ -1372,8 +1398,12 @@ func (p *relayProducer) reencodeDecision() (core.Decision, bool) {
 	p.mu.Lock()
 	info, dec := p.info, p.dec
 	p.mu.Unlock()
-	caps, opts := p.caps, liveAudioOptions(info, p.caps)
-	next := p.s.transcoder().Decide(info, caps, opts)
+	return p.s.reencoded(info, p.caps, dec)
+}
+
+func (s *Service) reencoded(info core.MediaInfo, caps core.ClientCaps, dec core.Decision) (core.Decision, bool) {
+	opts := liveAudioOptions(info, caps)
+	next := s.transcoder().Decide(info, caps, opts)
 	if next.VideoCopy {
 		return next, false
 	}
@@ -1382,7 +1412,7 @@ func (p *relayProducer) reencodeDecision() (core.Decision, bool) {
 		// The encoder has a troubled stream to decode as well. H.264 spares a processor
 		// that has to do both from making HEVC at live speed.
 		caps.TranscodeVideoCodecs = []string{"h264"}
-		if other := p.s.transcoder().Decide(info, caps, opts); other.EncodesVideo(info) && other.VideoCodec == "h264" {
+		if other := s.transcoder().Decide(info, caps, opts); other.EncodesVideo(info) && other.VideoCodec == "h264" {
 			next = other
 		}
 	}
@@ -1667,25 +1697,32 @@ func (p *relayProducer) staysCopied() {
 // processor would fall behind, and that is worse than some damage.
 func (p *relayProducer) convertsInTime() bool {
 	p.mu.Lock()
-	v := p.info.Video()
+	info := p.info
 	p.mu.Unlock()
+	return p.s.convertsInTime(info)
+}
+
+func (s *Service) convertsInTime(info core.MediaInfo) bool {
+	v := info.Video()
 	if v == nil || v.Width <= 1920 && v.Height <= 1088 {
 		return true
 	}
-	hw := p.s.transcoder().HWAccel()
+	hw := s.transcoder().HWAccel()
 	return hw.Name != "" && hw.Name != transcode.AccelNone
 }
 
 // tornSince reports that packets of the picture went missing in the input since the piece
-// before.
-func (p *relayProducer) tornSince() bool {
+// before, and what else happened to it until now.
+func (p *relayProducer) tornSince() (bool, inputMark) {
 	if p.s == nil {
-		return false
+		return false, inputMark{}
 	}
 	h, _ := p.s.inputHealth(p.sess.Load())
 	before := p.torn
 	p.torn = h.torn
-	return h.torn > before
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return h.torn > before, inputMark{producer: p.gen, reconnects: h.Reconnects, stalls: h.Stalls, lapped: h.lapped}
 }
 
 // damageCheckable limits the per-segment decode check to pictures it can
@@ -1920,10 +1957,19 @@ func (b *backupRest) asked(now time.Time, switched bool) {
 }
 
 func (p *relayProducer) inputID() string {
+	_, src := p.playing()
+	return src.ID
+}
+
+// playing is the channel and the source whose picture is read now.
+func (p *relayProducer) playing() (channelID string, src StreamSource) {
 	ss := p.sess.Load()
+	if ss == nil {
+		return "", StreamSource{}
+	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	return ss.inputSource.ID
+	return ss.info.Channel.ID, ss.inputSource
 }
 
 func (p *relayProducer) hasBackup() bool {
