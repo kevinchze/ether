@@ -33,7 +33,7 @@ var sensitive = map[string]bool{
 	"xetherstreamtoken": true, "streamtoken": true, "xetherreadtoken": true, "readtoken": true,
 	"xetherresolvetoken": true, "resolvetoken": true, "xetherviewertoken": true, "viewertoken": true,
 	"xetherdeliverytoken": true, "plugintoken": true, "sharetoken": true, "downloadtoken": true,
-	"credential": true, "xetherplugincredential": true, "xetherbackuppassword": true, "xetherpick": true, "xembytoken": true, "xembyauthorization": true, "xmediabrowsertoken": true, "xroomtoken": true, "jointoken": true, "roomaccesstoken": true, "opentoken": true, "ticket": true, "code": true, "devicecode": true, "pincode": true, "codeverifier": true, "invite": true, "secrets": true, "tag": true, "imagetags": true, "backdropimagetags": true,
+	"credential": true, "xetherplugincredential": true, "xetherbackuppassword": true, "xetherpick": true, "etherdeferred": true, "xembytoken": true, "xembyauthorization": true, "xmediabrowsertoken": true, "xroomtoken": true, "jointoken": true, "roomaccesstoken": true, "opentoken": true, "ticket": true, "code": true, "devicecode": true, "pincode": true, "codeverifier": true, "invite": true, "secrets": true, "tag": true, "imagetags": true, "backdropimagetags": true,
 	"username": true, "password": true, "passwd": true, "pwd": true, "pw": true, "newpw": true, "currentpw": true, "currentpassword": true, "pass": true, "passkey": true, "authkey": true, "torrentpass": true,
 	"secret": true, "clientsecret": true, "apikey": true, "xapikey": true, "apitoken": true, "fanartkey": true, "clientkey": true,
 	"authorization": true, "proxyauthorization": true, "cookie": true, "setcookie": true,

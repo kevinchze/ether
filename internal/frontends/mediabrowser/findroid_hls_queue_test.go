@@ -36,6 +36,7 @@ type neighbourStage struct {
 
 	mu           *sync.Mutex
 	protocol     string
+	peer         string
 	plans        *int
 	sessionsSeen chan struct{}
 	holdPlan     *frontend.RatingKey
@@ -49,6 +50,13 @@ func (s *neighbourStage) as(client, deviceID, token string) *neighbourStage {
 	other.auth = `MediaBrowser Client="` + client + `", Device="Phone", DeviceId="` + deviceID + `", Version="1.2.0", Token="` + token + `"`
 	other.currentAnswer = neighbourAnswer{}
 	return &other
+}
+
+func (s *neighbourStage) peerIP() string {
+	if s.peer == "" {
+		return "192.0.2.1"
+	}
+	return s.peer
 }
 
 func (s *neighbourStage) liveSessions() []frontend.Session {
@@ -174,12 +182,15 @@ func setupNeighbourStageProto(t *testing.T, client, protocol, deviceID, token st
 			}
 			return out, nil
 		},
-		StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, id string, _ frontend.StreamRequest) (string, error) {
+		StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, id string, req frontend.StreamRequest) (string, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if failStarts > 0 {
 				failStarts--
 				return "", errors.New("stream start failed")
+			}
+			if req.Format == frontend.StreamDirect {
+				return "/sessions/media/" + id + "/scoped/file", nil
 			}
 			return "/sessions/media/" + id + "/scoped/master.m3u8", nil
 		},
@@ -252,7 +263,7 @@ func (s *neighbourStage) playbackInfo(t *testing.T, key frontend.RatingKey) neig
 	body := `{"IsPlayback":true,"MaxStreamingBitrate":100000000,"DeviceProfile":{"Name":"Direct play all","MaxStreamingBitrate":40000000,"DirectPlayProfiles":[],"TranscodingProfiles":[]}}`
 	r := httptest.NewRequest("POST", "/"+s.protocol+"/Items/"+ids.RatingKeyGUID(key)+"/PlaybackInfo", strings.NewReader(body))
 	r.Header.Set("Authorization", s.auth)
-	r.Header.Set("X-Test-IP", "192.0.2.1")
+	r.Header.Set("X-Test-IP", s.peerIP())
 	w := httptest.NewRecorder()
 	s.inst.Handler().ServeHTTP(w, r)
 	var answer neighbourAnswer
@@ -269,7 +280,7 @@ func (s *neighbourStage) get(t *testing.T, path string, withAuth bool) *httptest
 	if withAuth {
 		r.Header.Set("Authorization", s.auth)
 	}
-	r.Header.Set("X-Test-IP", "192.0.2.1")
+	r.Header.Set("X-Test-IP", s.peerIP())
 	w := httptest.NewRecorder()
 	s.inst.Handler().ServeHTTP(w, r)
 	return w
@@ -712,6 +723,93 @@ func TestDeferredHLSCredentialLessFailedStartStaysOneTry(t *testing.T) {
 		t.Fatalf("credential-less retry = %d: %s", w.Code, w.Body.String())
 	}
 	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(next), false)
+}
+
+// Asking about the same pending episode twice keeps the first mark:
+// Next at the FIRST address, without credentials, opens it, and the
+// second address gives the same play.
+func TestSecondAskKeepsFirstMark(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	next := s.episodes[2].Key
+	first := answerPath(t, s.playbackInfo(t, next))
+	second := answerPath(t, s.playbackInfo(t, next))
+	if first != second {
+		t.Fatalf("second ask changed the address: %q then %q", first, second)
+	}
+	w := s.get(t, first, false)
+	if w.Code != 200 {
+		t.Fatalf("Next at the first address = %d: %s", w.Code, w.Body.String())
+	}
+	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(next), false)
+	opened := *s.opened
+	if w := s.get(t, second, false); w.Code != 200 {
+		t.Fatalf("second address again = %d: %s", w.Code, w.Body.String())
+	}
+	if *s.opened != opened {
+		t.Fatalf("second read opened another session: opened %d -> %d", opened, *s.opened)
+	}
+}
+
+// The phone changes network between the answer and Next: the mark is
+// not tied to the address, the session is filed under the reader's
+// address, and a second read gives the same one session.
+func TestDeferredMarkSurvivesNetworkChange(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	next := s.episodes[2].Key
+	address := answerPath(t, s.playbackInfo(t, next))
+	s.peer = "192.0.2.77"
+	w := s.get(t, address, false)
+	if w.Code != 200 {
+		t.Fatalf("Next from the new network = %d: %s", w.Code, w.Body.String())
+	}
+	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(next), false)
+	opened := *s.opened
+	if w := s.get(t, address, false); w.Code != 200 {
+		t.Fatalf("same address again from the new network = %d: %s", w.Code, w.Body.String())
+	}
+	if *s.opened != opened {
+		t.Fatalf("second read opened a second session: opened %d -> %d", opened, *s.opened)
+	}
+}
+
+// While a Findroid plan for a deferred neighbour is held, another app's
+// existing direct reopen runs on its own lock and does not wait.
+func TestFindroidPlanHeldDoesNotBlockDirectReopen(t *testing.T) {
+	a := setupNeighbourStageProto(t, "Findroid", "jellyfin", "phone-a", "grant-a")
+	b := a.as("Jellyfin Web", "phone-b", "grant-b")
+	current := a.playCurrent(t)
+	b.playCurrent(t)
+	if answer := b.playbackInfo(t, b.episodes[2].Key); answer.PlaySessionID == "" {
+		t.Fatalf("the other app's next ask = %+v, want a session at once", answer)
+	}
+	next := a.episodes[2].Key
+	address := answerPath(t, a.playbackInfo(t, next))
+	*a.holdPlan = next
+	first := make(chan int, 1)
+	go func() { first <- a.get(t, address, false).Code }()
+	select {
+	case <-a.planEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the deferred read never reached its plan")
+	}
+	direct := make(chan int, 1)
+	go func() {
+		direct <- b.get(t, "/jellyfin/Videos/"+ids.RatingKeyGUID(current)+"/stream?static=true", false).Code
+	}()
+	select {
+	case code := <-direct:
+		if code != http.StatusPartialContent {
+			t.Fatalf("direct reopen while the Findroid plan is held = %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("another app's direct reopen waited on the Findroid plan")
+	}
+	close(a.planRelease)
+	if code := <-first; code != 200 {
+		t.Fatalf("deferred read after release = %d", code)
+	}
 }
 
 // Only a playlist or a media piece counts as reading; a HEAD is filtered
