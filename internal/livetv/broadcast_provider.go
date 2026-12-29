@@ -21,6 +21,7 @@ import (
 // reopen, codec-change rejoin, backup source, hot standby) is a new decoder
 // spliced into the same encoder timeline by the broadcast clock.
 type providerBroadcastPlanner struct {
+	openingStandby  atomic.Bool
 	provider        providerTracker
 	guideCancel     context.CancelFunc
 	guideDone       chan struct{}

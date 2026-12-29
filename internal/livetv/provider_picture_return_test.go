@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 func TestProviderPictureReturn(t *testing.T) {
@@ -160,5 +161,118 @@ func TestProviderReturnLateOverload(t *testing.T) {
 	h.lowered(now.Add(10*time.Minute), true)
 	if h.wait != time.Minute {
 		t.Errorf("ten-minute return left wait %v", h.wait)
+	}
+}
+
+func TestPictureReturnAfterInterruption(t *testing.T) {
+	for _, kind := range []string{"queue", "hold", "screen", "standby", "refused"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				h := newStepOutput(&stagedChannel{c: Channel{ID: "live"}, now: time.Now(), b: &broadcast{ctx: ctx, cancel: cancel, segment: 2 * time.Second, renditions: map[string]*broadcastRendition{}}}, 1)
+				defer h.stop()
+				b := h.b
+				if kind == "queue" {
+					ss, err := h.tune(t.Context(), "full", 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer ss.broadcast.close()
+					b.mu.Lock()
+					r := b.renditions["1080-8000"]
+					b.mu.Unlock()
+					for i := range 111 {
+						r.queue.mu.Lock()
+						r.queue.repeating = i < 20
+						r.queue.frames = nil
+						if i == 64 || i == 109 {
+							r.queue.frames = make([]broadcastQueuedFrame, 8)
+						}
+						r.queue.mu.Unlock()
+						time.Sleep(time.Second)
+						synctest.Wait()
+						if i == 19 && h.running() != "5000" {
+							t.Fatal("did not lower")
+						}
+					}
+					if h.running() != "8000" {
+						t.Fatal("brief queue bumps prevented recovery")
+					}
+					return
+				}
+				b.format.FPSNum, b.ladder, b.picture = 50, pictureLadder{}, libraryPicture{}
+				p := &providerBroadcastPlanner{}
+				b.planner = p
+				b.qualitySource.Store(&providerBroadcastDecoder{})
+				var r *broadcastRendition
+				for range 2 {
+					var err error
+					r, _, err = b.attachRendition(t.Context(), "live", core.Decision{VideoCodec: "h264", MaxHeight: 1080, BitrateKbps: 12000}, core.ClientCaps{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer b.releaseRendition("live", r, 0)
+				}
+				r.queue.mu.Lock()
+				r.queue.repeating = true
+				r.queue.mu.Unlock()
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				if h.running() != "7500" {
+					t.Fatal("did not lower")
+				}
+				r.queue.mu.Lock()
+				r.queue.repeating = false
+				r.queue.mu.Unlock()
+				if kind == "refused" {
+					h.runner.mu.Lock()
+					h.runner.fail = true
+					start := h.runner.tries
+					h.runner.mu.Unlock()
+					time.Sleep(3 * time.Hour)
+					synctest.Wait()
+					h.runner.mu.Lock()
+					tries := h.runner.tries - start
+					h.runner.mu.Unlock()
+					if tries != 5 {
+						t.Fatalf("%d refused returns", tries)
+					}
+					return
+				}
+				time.Sleep(58 * time.Second)
+				synctest.Wait()
+				if kind == "standby" {
+					p.mu.Lock()
+					p.standby = &steadyStandby{}
+					p.mu.Unlock()
+				} else {
+					b.mu.Lock()
+					b.notePicture(kind == "hold", transcode.RawFrame{HeldPicture: kind == "hold"})
+					b.mu.Unlock()
+				}
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+				p.mu.Lock()
+				p.standby = nil
+				p.mu.Unlock()
+				if h.running() != "7500" {
+					t.Fatal("raised during interruption")
+				}
+				b.qualitySource.Store(&providerBroadcastDecoder{})
+				b.mu.Lock()
+				b.notePicture(true, transcode.RawFrame{})
+				b.mu.Unlock()
+				time.Sleep(59 * time.Second)
+				synctest.Wait()
+				if h.running() != "7500" {
+					t.Fatal("raised on backup before a healthy minute")
+				}
+				time.Sleep(3 * time.Second)
+				synctest.Wait()
+				if h.running() != "12000" {
+					t.Fatal("did not recover on backup")
+				}
+			})
+		})
 	}
 }

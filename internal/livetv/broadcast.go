@@ -409,7 +409,9 @@ type broadcast struct {
 	stallSince time.Time
 	refillAt   time.Time
 	// lastFresh is whether the last published tick carried a new picture.
-	lastFresh bool
+	lastFresh   bool
+	qualityGap  time.Time // last interruption on air, guarded by mu
+	qualityHeld bool
 }
 
 func newBroadcast(ctx context.Context, runner transcode.ContinuousRunner, planner broadcastPlanner, format transcode.RawFormat) (*broadcast, error) {
@@ -1278,6 +1280,17 @@ func (b *broadcast) acceptFrame(f *transcode.RawFrame, ok bool) bool {
 	}
 	f.ReleaseVideo()
 	return false
+}
+
+// Called under mu so even a brief hold between encoder samples is seen.
+func (b *broadcast) notePicture(fresh bool, frame transcode.RawFrame) {
+	b.lastFresh = fresh
+	if !b.shared() {
+		b.qualityHeld = !fresh || frame.HeldPicture
+		if b.qualityHeld {
+			b.qualityGap = time.Now()
+		}
+	}
 }
 
 func (b *broadcast) step(now time.Time) bool {
@@ -2221,8 +2234,8 @@ func (b *broadcast) step(now time.Time) bool {
 			b.logger.Debug("broadcast encoder progress", "rendition", id, "inputTick", b.tick, "pendingTicks", pending, "repeating", repeating, "encoder", progress)
 		}
 	}
+	b.notePicture(fresh, frame)
 	b.mu.Unlock()
-	b.lastFresh = fresh
 	return true
 }
 

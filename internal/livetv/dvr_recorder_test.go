@@ -3,18 +3,23 @@ package livetv
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv/dvr"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // growingLiveRelay is an encoder whose live playlist gains a segment on
@@ -207,14 +212,67 @@ func TestDVRRecordingThroughPictureReturn(t *testing.T) {
 			t.Skip(tool + " required")
 		}
 	}
-	cuts := make([][]byte, 3)
-	for i, size := range []string{"320x180", "160x90", "320x180"} {
-		cmd := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s="+size+":r=25:d=1", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-mpegts_flags", "+initial_discontinuity", "-output_ts_offset", fmt.Sprint(i), "-f", "mpegts", "-")
-		cut, err := cmd.Output()
-		if err != nil {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	ff, _ := exec.LookPath("ffmpeg")
+	fp, _ := exec.LookPath("ffprobe")
+	m, err := transcode.New(config.Transcode{FFmpegPath: ff, FFprobePath: fp, TempDir: t.TempDir()}, slog.New(slog.DiscardHandler), transcode.WithoutHWDetection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	format := transcode.RawFormat{Width: 640, Height: 360, FPSNum: 25, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+	enc, err := m.StartEncoder(ctx, transcode.EncoderRequest{Source: format, SegmentDuration: time.Second, DVRWindow: time.Minute, Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 360, BitrateKbps: 1200}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+	high := transcode.RetuneStep{BitrateKbps: 1200, Work: transcode.ChannelWork{Height: 360}}
+	low := transcode.RetuneStep{BitrateKbps: 500, Faster: true, Work: transcode.ChannelWork{Height: 180}}
+	frame := transcode.RawFrame{Video: make([]byte, 640*360*3/2), PCM: make([]byte, 4*48000/25)}
+	for i := range frame.PCM {
+		frame.PCM[i] = byte(i)
+	}
+	tick := 0
+	feed := func(n int) {
+		t.Helper()
+		for range n {
+			frame.OutputTime = time.Unix(1000, 0).Add(format.FrameTime(int64(tick)))
+			if err := enc.Write(ctx, frame); err != nil {
+				t.Fatal(err)
+			}
+			tick++
+		}
+	}
+	feed(55)
+	change := func(to, from transcode.RetuneStep) int64 {
+		t.Helper()
+		done := enc.(retuner).Retune(to, from)
+		feed(50)
+		result := <-done
+		if result.Err != nil {
+			t.Fatal(result.Err)
+		}
+		return result.Seq
+	}
+	down := change(low, high)
+	up := change(high, low)
+	feed(55)
+	if down < 1 || up <= down {
+		t.Fatalf("cuts %d and %d", down, up)
+	}
+	index := enc.Segments()
+	var cuts [][]byte
+	for seq := down - 1; seq <= up; seq++ {
+		if _, err := index.Wait(ctx, seq-1); err != nil {
 			t.Fatal(err)
 		}
-		cuts[i] = cut
+		w := httptest.NewRecorder()
+		index.ServeTS(w, httptest.NewRequest(http.MethodGet, "/", nil), seq)
+		if w.Code != http.StatusOK {
+			t.Fatalf("piece %d status %d", seq, w.Code)
+		}
+		cuts = append(cuts, w.Body.Bytes())
 	}
 	path := recordSessionSegments(t, cuts)
 	out, err := exec.CommandContext(t.Context(), "ffprobe", "-v", "error", "-select_streams", "v", "-show_frames", "-show_entries", "frame=stream_index,width,height", "-of", "csv=p=0", path).CombinedOutput()
@@ -226,19 +284,34 @@ func TestDVRRecordingThroughPictureReturn(t *testing.T) {
 		if line == "" {
 			continue
 		}
-		want := "0,320,180"
-		if frames >= 25 && frames < 50 {
-			want = "0,160,90"
+		want := "0,640,360"
+		if frames >= 25 && frames < 25*(len(cuts)-1) {
+			want = "0,320,180"
 		}
 		if !strings.HasPrefix(line, want) {
 			t.Fatalf("frame %d: %s, want %s", frames, line, want)
 		}
 		frames++
 	}
-	if frames != 75 {
+	if frames != 25*len(cuts) {
 		t.Fatalf("decoded %d frames", frames)
 	}
-	t.Logf("decoded %d pictures in one stream through both size changes", frames)
+	out, err = exec.CommandContext(ctx, fp, "-v", "error", "-select_streams", "a:0", "-show_frames", "-show_entries", "frame=nb_samples", "-of", "csv=p=0", path).CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := 0
+	for _, field := range strings.Fields(string(out)) {
+		n, err := strconv.Atoi(field)
+		if err != nil {
+			t.Fatal(err)
+		}
+		samples += n
+	}
+	if delta := samples - 48000*len(cuts); delta < -4096 || delta > 4096 {
+		t.Fatalf("decoded %d samples for %d seconds", samples, len(cuts))
+	}
+	t.Logf("decoded %d pictures and %d audio samples through both size changes", frames, samples)
 }
 
 func TestDVRShutdownKeepsRecording(t *testing.T) {
