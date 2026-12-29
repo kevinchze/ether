@@ -37,14 +37,17 @@ type playbackRequest struct {
 	MaxHeight           int                `json:"MaxHeight"`
 	ExplicitMaxBitrate  bool               `json:"-"`
 	RequestedMaxBitrate int                `json:"-"`
-	IsPlayback          *bool              `json:"IsPlayback"`
-	AutoOpenLiveStream  *bool              `json:"AutoOpenLiveStream"`
-	EnableDirectPlay    *bool              `json:"EnableDirectPlay"`
-	EnableDirectStream  *bool              `json:"EnableDirectStream"`
-	EnableTranscoding   *bool              `json:"EnableTranscoding"`
-	StartTimeTicks      int64              `json:"StartTimeTicks"`
-	AudioStreamIndex    *int               `json:"AudioStreamIndex"`
-	SubtitleStreamIndex *int               `json:"SubtitleStreamIndex"`
+	// ProfileMaxBitrate is the sent profile's own maximum, before a
+	// per-request limit lowers it.
+	ProfileMaxBitrate   int   `json:"-"`
+	IsPlayback          *bool `json:"IsPlayback"`
+	AutoOpenLiveStream  *bool `json:"AutoOpenLiveStream"`
+	EnableDirectPlay    *bool `json:"EnableDirectPlay"`
+	EnableDirectStream  *bool `json:"EnableDirectStream"`
+	EnableTranscoding   *bool `json:"EnableTranscoding"`
+	StartTimeTicks      int64 `json:"StartTimeTicks"`
+	AudioStreamIndex    *int  `json:"AudioStreamIndex"`
+	SubtitleStreamIndex *int  `json:"SubtitleStreamIndex"`
 	// SubtitleIndexQuoted marks a SubtitleStreamIndex posted as a string,
 	// the way Jellyfin Web copies its subtitle menu's value.
 	SubtitleIndexQuoted bool `json:"-"`
@@ -142,6 +145,7 @@ func (p *playbackRequest) UnmarshalJSON(data []byte) error {
 	// Jellyfin's PlaybackInfoDto carries the player's quality choice as its
 	// own MaxStreamingBitrate; Jellyfin Web leaves the device profile's at the
 	// device maximum. The lower of the two is the limit, as with the query.
+	p.ProfileMaxBitrate = p.DeviceProfile.MaxStreamingBitrate
 	if limit := int64(raw.MaxStreamingBitrate); limit > 0 && limit <= 1<<31-1 {
 		p.ExplicitMaxBitrate = true
 		p.RequestedMaxBitrate = int(limit)
@@ -536,7 +540,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	// A queue prefetch from a device playing another title is answered from
 	// the plan alone; its stream opens the session when the player gets to it.
 	queued := false
-	if playback && channel == "" && !infuseCapped && i.deferQueuedPlayback(r, v, dev, key) {
+	// The HLS neighbour deferral is Findroid's, the one app whose queue
+	// prefetch is proven; every other app opens at once, as before.
+	if playback && channel == "" && !infuseCapped && (i.deferQueuedPlayback(r, v, dev, key) ||
+		(strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") &&
+			plainNeighbourAsk(r, body, wireID, versionFromItem) && i.deferHLSNeighbour(r, v, dev, key))) {
 		playback, queued = false, true
 	}
 	timings.playback = playback
@@ -902,6 +910,25 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if !playback && channel == "" && !interleaveRemux && (opts.DirectPlay || opts.DirectStream) {
 		if path := i.lazySourceURL(r, credential, planBase); path != "" {
 			source["Path"] = path
+		}
+	}
+	if queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" {
+		// A deferred neighbour has no session yet, but its answer must
+		// still name the address that opens it: the item's own master
+		// playlist, whose first read plans and opens the session. The
+		// lazy file address above would be taken for a plain file.
+		itemID := ids.RatingKeyGUID(key)
+		source["TranscodingUrl"] = "/Videos/" + itemID + "/master.m3u8"
+		source["TranscodingSubProtocol"] = "hls"
+		source["SupportsTranscoding"] = true
+		delete(source, "Path")
+		if strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") && plan.Media.Video() != nil {
+			source["Protocol"] = "Http"
+			source["SupportsDirectPlay"] = false
+			source["SupportsDirectStream"] = false
+			if base := i.verifiedMediaBase(r); base != "" {
+				source["Path"] = base + "/Videos/" + itemID + "/master.m3u8"
+			}
 		}
 	}
 	if playback {
@@ -2462,6 +2489,10 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessionID == "" && channel == "" && name == "universal" {
 		i.serveUniversalAudio(w, r, viewer, access, key, version, detailSource, expectedETag)
+		return
+	}
+	if sessionID == "" && !explicitSession && channel == "" && format == frontend.StreamHLS && r.Method == http.MethodGet &&
+		i.reopenDeferredHLS(w, r, i.peerAddr(r), key, viewer, access.Device) {
 		return
 	}
 	if sessionID == "" {

@@ -53,9 +53,12 @@ type anonEntry struct {
 	// per device, so those later opens retire the playing title's session.
 	superseded bool
 	// served is when a stream was last served from this entry.
-	served  time.Time
-	expires time.Time
-	seq     uint64
+	served time.Time
+	// servedHLS marks a served time earned by an HLS playlist or piece,
+	// the reads that prove a converted title is the one playing.
+	servedHLS bool
+	expires   time.Time
+	seq       uint64
 }
 
 // anonIndex is a bounded, per-instance map from (peer, item) to the most
@@ -160,10 +163,17 @@ func (x *anonIndex) touch(peer netip.Addr, item frontend.RatingKey, seq uint64) 
 const anonStreamingWindow = 30 * time.Second
 
 // streamingOther reports whether the viewer's device on this peer is playing
-// another item through a credential-less stream right now.
+// another item through a credential-less stream right now. A title read
+// over HLS is not this: its neighbours go through deferHLSNeighbour.
 func (x *anonIndex) streamingOther(peer netip.Addr, viewerID int64, deviceID string, item frontend.RatingKey) bool {
+	e, ok := x.playingOther(peer, viewerID, deviceID, item)
+	return ok && !e.servedHLS
+}
+
+// playingOther is the entry of the other item the device is reading now.
+func (x *anonIndex) playingOther(peer netip.Addr, viewerID int64, deviceID string, item frontend.RatingKey) (anonEntry, bool) {
 	if !peer.IsValid() || deviceID == "" {
-		return false
+		return anonEntry{}, false
 	}
 	now := time.Now()
 	x.mu.Lock()
@@ -174,11 +184,36 @@ func (x *anonIndex) streamingOther(peer netip.Addr, viewerID int64, deviceID str
 		}
 		for _, e := range list {
 			if e.viewer.ID == viewerID && e.device.ID == deviceID && !e.superseded && e.sessionID != "" && now.Sub(e.served) < anonStreamingWindow {
-				return true
+				return e, true
 			}
 		}
 	}
-	return false
+	return anonEntry{}, false
+}
+
+// noteHLSRead records a successful read of a session's own HLS playlist or
+// piece. The device belongs to what it reads: this, not a PlaybackInfo,
+// is what makes a converted title the playing one.
+func (x *anonIndex) noteHLSRead(peer netip.Addr, sessionID string) {
+	if !peer.IsValid() || sessionID == "" {
+		return
+	}
+	now := time.Now()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(now)
+	for key, list := range x.entries {
+		if key.peer != peer {
+			continue
+		}
+		for idx := range list {
+			if list[idx].sessionID == sessionID && !list[idx].superseded {
+				list[idx].served = now
+				list[idx].servedHLS = true
+				list[idx].expires = now.Add(anonSessionTTL)
+			}
+		}
+	}
 }
 
 // forget drops a peer's windows for an item its viewer stopped, so a stopped
@@ -341,6 +376,72 @@ func (i *instance) deferQueuedPlayback(r *http.Request, viewer *frontend.Viewer,
 	return i.anon.streamingOther(i.peerAddr(r), viewer.ID, device.ID, item)
 }
 
+// explicitBitrateChoice is the neighbour rule's own bitrate test: a
+// per-request limit below the profile's own maximum as sent. It is not
+// ExplicitMaxBitrate, which counts any limit the app sends on purpose.
+func explicitBitrateChoice(body playbackRequest) bool {
+	return body.RequestedMaxBitrate > 0 &&
+		(body.ProfileMaxBitrate == 0 || body.RequestedMaxBitrate < body.ProfileMaxBitrate)
+}
+
+// plainNeighbourAsk reports whether a PlaybackInfo carries nothing a
+// person picked: no session retry, no track index, no version, and no
+// bitrate limit below the profile's own maximum. A queue built by the
+// player asks plainly; a track or quality change does not.
+func plainNeighbourAsk(r *http.Request, body playbackRequest, wireID, versionFromItem string) bool {
+	if body.PlaySessionId != "" || body.LiveStreamId != "" || body.AudioStreamIndex != nil || body.SubtitleStreamIndex != nil || explicitBitrateChoice(body) || versionFromItem != "" {
+		return false
+	}
+	for _, name := range []string{"AudioStreamIndex", "SubtitleStreamIndex", "PlaySessionId", "LiveStreamId"} {
+		if values := route.Query(r.URL.Query(), name); len(values) != 0 {
+			return false
+		}
+	}
+	for _, source := range append([]string{body.MediaSourceId}, route.Query(r.URL.Query(), "MediaSourceId")...) {
+		if source != "" && !strings.EqualFold(source, wireID) {
+			return false
+		}
+	}
+	return true
+}
+
+// deferHLSNeighbour reports whether this PlaybackInfo is a plain ask for
+// the episode beside the converted one the device is reading now. Such
+// an ask is answered from the plan alone, as a credential-less queue
+// prefetch is; its first HLS read opens the session then.
+func (i *instance) deferHLSNeighbour(r *http.Request, viewer *frontend.Viewer, device frontend.Device, item frontend.RatingKey) bool {
+	if i.anon == nil || viewer == nil || item == 0 || i.host.Experience == nil {
+		return false
+	}
+	playing, ok := i.anon.playingOther(i.peerAddr(r), viewer.ID, device.ID, item)
+	if !ok || !playing.servedHLS {
+		return false
+	}
+	current, ok := i.storedListTitle(r, viewer, playing.item)
+	if !ok {
+		return false
+	}
+	candidate, ok := i.storedListTitle(r, viewer, item)
+	if !ok {
+		return false
+	}
+	show := parentShowKey(current)
+	if show == 0 || show != parentShowKey(candidate) || current.Type != frontend.TypeEpisode || candidate.Type != frontend.TypeEpisode {
+		return false
+	}
+	page, err := i.host.Experience.Children(r.Context(), viewer, device, show,
+		frontend.ItemQuery{Recursive: true, Types: []frontend.MediaType{frontend.TypeEpisode}, AdjacentTo: playing.item})
+	if err != nil {
+		return false
+	}
+	for _, neighbour := range page.Items {
+		if neighbour.Key == item {
+			return true
+		}
+	}
+	return false
+}
+
 // rememberQueuedPlayback records a deferred queue entry: no session yet, and
 // the plan request its stream opens one from.
 func (i *instance) rememberQueuedPlayback(r *http.Request, viewer *frontend.Viewer, item frontend.RatingKey, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest) {
@@ -448,6 +549,55 @@ func (i *instance) reopenAnonymous(r *http.Request, peer netip.Addr, key fronten
 	return entry, access, sessions, live
 }
 
+// reopenDeferredHLS opens a deferred neighbour at its first HLS read. The
+// ask is planned and opened then, as an ordinary play, so permission is
+// checked as it stands at the read and the title left behind keeps its
+// place. A nil viewer takes the note's own viewer and device, for a
+// credential-less first read from the same peer.
+func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
+	if i.anon == nil || i.host.Sessions == nil {
+		return false
+	}
+	i.anon.reopen.Lock()
+	defer i.anon.reopen.Unlock()
+	entry, ok := i.anon.lookup(peer, key)
+	if !ok || entry.plan == nil || entry.sessionID != "" || entry.channel != "" {
+		return false
+	}
+	if viewer == nil {
+		stored := entry.viewer
+		viewer, device = &stored, entry.device
+	}
+	if entry.viewer.ID != viewer.ID || entry.device.ID == "" || entry.device.ID != device.ID {
+		return false
+	}
+	if _, ok := i.authorizePlaybackItem(r, viewer, key); !ok {
+		return false
+	}
+	request := *entry.plan
+	request.Viewer = viewer
+	request.Device = device
+	request.Intent.Estimate = false
+	request.Intent.ViewerPlay = true
+	request.Intent.Queued = false
+	plan, err := i.host.Sessions.Plan(frontend.WithPlaybackDelivery(r.Context()), request)
+	if err != nil || plan.Estimated {
+		return false
+	}
+	session, err := i.host.Sessions.Open(r.Context(), frontend.OpenRequest{Protocol: i.protocol, PlanID: plan.ID, Viewer: viewer, Device: device})
+	if err != nil {
+		return false
+	}
+	access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: i.protocol}
+	i.rememberAnonymousSession(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request)
+	url, err := i.host.Sessions.StartStream(r.Context(), access, session.ID, frontend.StreamRequest{Format: frontend.StreamHLS, Position: request.Intent.Position, FullTimeline: true})
+	if err != nil {
+		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
+		return false
+	}
+	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
+}
+
 // serveAnonymousStream answers a credential-less stream alias by matching a
 // session an authenticated viewer recently opened from the same peer for the
 // same item. It reports whether it wrote a response; the caller keeps the
@@ -488,6 +638,9 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 		if sourceIDs[0] != entry.sourceID && !sameVersionHandle(sourceIDs[0], entry.version) && !sameVersionHandle(sourceIDs[0], entry.detailSrc) {
 			return false
 		}
+	}
+	if format == frontend.StreamHLS && entry.sessionID == "" && r.Method == http.MethodGet {
+		return i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{})
 	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {
