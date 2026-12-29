@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -183,27 +184,32 @@ func TestProviderCapacityPolicy(t *testing.T) {
 		}
 	})
 	t.Run("connection limit with zero established connections enters backoff", func(t *testing.T) {
-		s := nntptest.Start(t, nntptest.Options{Username: "user", Password: "pass"})
-		s.SetFault(func(cmd, arg string) nntptest.Fault {
-			if cmd == "AUTHINFO" && arg == "PASS pass" {
-				return nntptest.Fault{Code: 481, Text: "max number of simultaneous connections"}
+		synctest.Test(t, func(t *testing.T) {
+			s := nntptest.Start(t, nntptest.Options{Pipe: true, Username: "user", Password: "pass"})
+			s.SetFault(func(cmd, arg string) nntptest.Fault {
+				if cmd == "AUTHINFO" && arg == "PASS pass" {
+					return nntptest.Fault{Code: 481, Text: "max number of simultaneous connections"}
+				}
+				return nntptest.Fault{}
+			})
+			cfg := s.Provider("p", 4)
+			f := newFetcher(t, []config.UsenetProvider{cfg}, Options{
+				MinIdle:     -1,
+				DialContext: s.Dial,
+			})
+			p := poolFor(t, f, "p")
+			_, err := p.get(context.Background(), core.PriorityLive)
+			// No login has succeeded, so there is no occupied place to
+			// wait for. The first refusal must rest this account immediately.
+			var rest *backoffError
+			if !errors.As(err, &rest) || !errors.Is(rest.cause, ErrConnectionLimit) || errors.Is(rest.cause, ErrAuthFailed) || s.Stats().Accepted != 1 {
+				t.Fatalf("unexpected error: %v", err)
 			}
-			return nntptest.Fault{}
+			st := p.stats()
+			if st.State != StateBackoff || st.LiveConnections != 0 {
+				t.Fatalf("expected backoff state when 0 connections can be established, got %+v", st)
+			}
 		})
-		cfg := s.Provider("p", 4)
-		f := newFetcher(t, []config.UsenetProvider{cfg}, Options{
-			MinIdle: -1,
-			limits:  limitTiming{refusalPause: time.Millisecond, backoffMin: time.Millisecond},
-		})
-		p := poolFor(t, f, "p")
-		_, err := p.get(context.Background(), core.PriorityLive)
-		if !errors.Is(err, errAtLimit) || errors.Is(err, ErrAuthFailed) {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		st := p.stats()
-		if st.State != StateBackoff || st.LiveConnections != 0 {
-			t.Fatalf("expected backoff state when 0 connections can be established, got %+v", st)
-		}
 	})
 	t.Run("shrink and recovery", func(t *testing.T) {
 		s := nntptest.Start(t, nntptest.Options{Username: "user", Password: "pass"})
