@@ -18,6 +18,8 @@ type RetuneStep struct {
 	BitrateKbps int
 	Faster      bool // trade quality for speed when the processor encodes, and send at most 30 pictures a second
 	Work        ChannelWork
+	// StillWanted is checked at the cut, before stopping the running encoder.
+	StillWanted func() bool
 }
 
 // RetuneResult reports the first segment made at the new step.
@@ -60,9 +62,13 @@ func (e *continuousEncoder) Retune(to, from RetuneStep) <-chan RetuneResult {
 
 func (q *continuousRetunes) take() *continuousRetune {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	r := q.pending
 	q.pending = nil
+	q.mu.Unlock()
+	if r != nil && r.to.StillWanted != nil && !r.to.StillWanted() {
+		r.done <- RetuneResult{Err: ErrRetuneSuperseded}
+		return nil
+	}
 	return r
 }
 

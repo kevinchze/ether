@@ -401,7 +401,9 @@ func (p *providerBroadcastPlanner) watchStandby(ctx context.Context) {
 			round.failed = failed
 			if sb == nil && !racing && !round.finished && (urgent || !now.Before(round.retry)) {
 				serial++
+				p.openingStandby.Store(true)
 				p.openStandby(ctx, a.src, left, serial, h, threshold, &round)
+				p.openingStandby.Store(false)
 				if grant != nil && round.finished {
 					grant.backupWaiting.Store(false)
 				}

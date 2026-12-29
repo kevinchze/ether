@@ -387,6 +387,7 @@ func (p *reservePacer) next(in *broadcastInput, wantSamples int, tempo float64, 
 	cur.emitted = true
 	out := transcode.RawFrame{
 		PCM:            pcm,
+		HeldPicture:    cur.picture.HeldPicture,
 		SourcePTS:      cur.pts,
 		SourcePTSValid: cur.valid,
 		PolicyTags:     cur.tags,

@@ -275,6 +275,10 @@ func (b *broadcast) settleLocked(r *broadcastRendition, busy bool) *stepChange {
 }
 
 func (b *broadcast) retuneLocked(r *broadcastRendition, want pictureStep, busy bool) *stepChange {
+	return b.retuneIfLocked(r, want, busy, nil)
+}
+
+func (b *broadcast) retuneIfLocked(r *broadcastRendition, want pictureStep, busy bool, stillWanted func() bool) *stepChange {
 	if heading, was := r.headingLocked(); heading.same(want) && was == busy {
 		return r.change
 	}
@@ -296,6 +300,7 @@ func (b *broadcast) retuneLocked(r *broadcastRendition, want pictureStep, busy b
 	from := r.now
 	from.height = cmp.Or(from.height, b.format.Height)
 	to := step(want)
+	to.StillWanted = stillWanted
 	if !b.shared() && want.height == 0 && r.now.height > 0 {
 		to.Work.Height = b.format.Height
 	}
@@ -399,15 +404,17 @@ func (b *broadcast) spareLocked() *broadcastRendition {
 
 // pictureSample is one second's evidence of whether an encoder keeps up.
 type pictureSample struct {
-	speed     float64 // ffmpeg's average since it started; 0 unknown
-	repeating bool    // the output repeats pictures because this encoder is behind
-	repeats   int     // pictures repeated so far
-	backlog   int     // ticks waiting for the encoder
-	seq       int64   // newest finished segment
-	lag       time.Duration
-	provider  bool // whose own pauses make segments late as well
-	segment   time.Duration
-	fps       int
+	speed       float64 // ffmpeg's average since it started; 0 unknown
+	repeating   bool    // the output repeats pictures because this encoder is behind
+	repeats     int     // pictures repeated so far
+	backlog     int     // ticks waiting for the encoder
+	seq         int64   // newest finished segment
+	lag         time.Duration
+	interrupted bool
+	yielding    bool // capacity needed elsewhere
+	provider    bool // whose own pauses make segments late as well
+	segment     time.Duration
+	fps         int
 }
 
 const (
@@ -425,8 +432,6 @@ type pictureHealth struct {
 	epoch                                    uint64
 	speed                                    transcode.LiveEncodeSpeed
 	beforeResize                             float64
-	providerReturnTried                      bool
-	providerRoomSince                        time.Time
 	slowSince, healthySince, settled, raised time.Time
 	wait                                     time.Duration
 	backlog, late                            int
@@ -462,14 +467,17 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	}
 	h.repeats = h.repeats[max(0, len(h.repeats)-pictureRepeatLooks):]
 	often := s.repeats-h.repeats[0] > s.fps
-	if s.repeating || s.speed > 0 && s.speed < 1 && growing {
+	if s.repeating || s.speed > 0 && (s.speed < .98 || s.provider && s.speed < 1) && growing {
 		if h.slowSince.IsZero() {
 			h.slowSince = now
 		}
 	} else {
 		h.slowSince = time.Time{}
 	}
-	if !h.slowSince.IsZero() || h.late > 0 {
+	// A late piece can come from a provider pause. It interrupts the
+	// quiet minute, but only pressure at the encoder can lower that feed.
+	pause := s.provider && (s.interrupted || s.yielding || growing || s.speed > 0 && s.speed < .98 || s.segment > 0 && s.lag > s.segment/2)
+	if pause || !h.slowSince.IsZero() || h.late > 0 {
 		h.healthySince = now
 	}
 	if h.healthySince.IsZero() {
@@ -481,9 +489,15 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	return false, now.Sub(h.healthySince) >= h.wait
 }
 
-func (h *pictureHealth) lowered(now time.Time) {
-	if !h.raised.IsZero() && now.Sub(h.raised) < pictureReturnFail {
-		h.wait = min(2*max(h.wait, pictureReturn), pictureReturnMax)
+func (h *pictureHealth) lowered(now time.Time, provider bool) {
+	factor, limit, hold := 2, pictureReturnMax, pictureReturnFail
+	if provider {
+		// Retrying a larger provider picture can cause repeated stutters
+		// on a weak encoder. Reset only after ten minutes at full size.
+		factor, limit, hold = 5, time.Hour, 10*time.Minute
+	}
+	if !h.raised.IsZero() && now.Sub(h.raised) < hold {
+		h.backoff(factor, limit)
 	} else {
 		h.wait = pictureReturn
 	}
@@ -498,11 +512,14 @@ func (h *pictureHealth) returned(now time.Time) {
 	h.settle(now)
 }
 
+func (h *pictureHealth) backoff(factor int, limit time.Duration) {
+	h.wait = min(time.Duration(factor)*max(h.wait, pictureReturn), limit)
+}
+
 // refused leaves the picture where it is and asks again after another wait.
 func (h *pictureHealth) refused(now time.Time) { h.healthySince = now }
 
 func (h *pictureHealth) settle(now time.Time) {
-	h.providerRoomSince = time.Time{}
 	h.settled, h.slowSince, h.late, h.healthySince, h.repeats = now.Add(pictureSettle), time.Time{}, 0, now, nil
 }
 
@@ -529,7 +546,7 @@ func (q *broadcastFrameQueue) pressure() (repeating bool, repeats, backlog int) 
 // watchPicture keeps one encoder at the bitrate it should have, for its lifetime.
 func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 	if !b.shared() {
-		r.health.settle(time.Now()) // it stays lighter, so a slow start must not count
+		r.health.settle(time.Now()) // allow the provider to fill its first segment
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -585,9 +602,12 @@ func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 		b.mu.Unlock()
 		switch now := time.Now(); {
 		case !applied:
+			if sample.provider && was && !busy && !errors.Is(change.err, transcode.ErrRetuneSuperseded) {
+				r.health.backoff(5, time.Hour)
+			}
 			r.health.refused(now)
 		case busy && !was:
-			r.health.lowered(now)
+			r.health.lowered(now, sample.provider)
 		case was && !busy:
 			r.health.returned(now)
 		default:
@@ -610,12 +630,16 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	if source != r.health.source || epoch != r.health.epoch {
 		r.health.source, r.health.epoch = source, epoch
 		r.health.beforeResize = 0
-		r.health.providerRoomSince = time.Time{}
+		r.health.healthySince = now
 		r.health.speed = transcode.LiveEncodeSpeed{}
 		r.health.repeats = nil
 	}
 	growing := sample.backlog > r.health.backlog && sample.backlog > sample.fps/4
 	repeated := len(r.health.repeats) > 0 && sample.repeats > r.health.repeats[len(r.health.repeats)-1]
+	if sample.provider {
+		sample.interrupted = b.providerInterrupted(r.health.healthySince)
+	}
+	sample.yielding = yielding
 	down, up := r.health.observe(now, sample)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -623,32 +647,15 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 		return nil, r.busy
 	}
 	busy := r.busy
-	returnReady := false
-	if !b.shared() && busy {
-		// A live feed caps measured speed at about 1x. Only a trial
-		// can show whether the original size will now hold.
-		late := sample.segment > 0 && sample.lag > sample.segment/2
-		if yielding || down || late || growing || repeated || sample.repeating || sample.speed > 0 && sample.speed < .98 {
-			r.health.providerRoomSince = time.Time{}
-		} else if r.health.providerRoomSince.IsZero() {
-			r.health.providerRoomSince = now
-		} else {
-			healthy := min(now.Sub(r.health.providerRoomSince), now.Sub(r.health.healthySince))
-			// Once the smaller size has held, a later overload belongs
-			// to a new episode, even after our one return attempt.
-			if healthy >= pictureReturn {
-				r.health.beforeResize = 0
-			}
-			returnReady = !r.health.providerReturnTried && healthy >= 5*time.Minute
-		}
+	// A later overload is independent once the smaller size has held,
+	// even while a failed return is backing off.
+	if now.Sub(r.health.healthySince) >= pictureReturn {
+		r.health.beforeResize = 0
 	}
 	switch {
 	case down || yielding:
 		busy = true
-	case up && b.shared():
-		busy = false
-	case up && returnReady:
-		r.health.providerReturnTried = true
+	case up:
 		busy = false
 	}
 	want := b.wantLocked(r, busy)
@@ -667,7 +674,28 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	if want.kbps > r.now.kbps && !up && !r.health.steady(now) {
 		return nil, r.busy
 	}
+	if sample.provider && r.busy && !busy {
+		// The source can change while we wait for the next segment boundary.
+		since := r.health.healthySince
+		return b.retuneIfLocked(r, want, busy, func() bool {
+			return !b.providerInterrupted(since) && b.qualitySource.Load() == source && (source == nil || source.decodeEpoch.Load() == epoch)
+		}), r.busy
+	}
 	return b.settleLocked(r, busy), r.busy
+}
+
+func (b *broadcast) providerInterrupted(since time.Time) bool {
+	if p, ok := b.planner.(*providerBroadcastPlanner); ok {
+		p.mu.Lock()
+		waiting := p.openingStandby.Load() || p.standby != nil && !p.standby.ready()
+		p.mu.Unlock()
+		if waiting {
+			return true
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.qualityHeld || b.qualityGap.After(since)
 }
 
 // steady reports that nothing is wrong right now.
