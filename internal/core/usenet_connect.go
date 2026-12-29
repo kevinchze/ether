@@ -173,3 +173,15 @@ func withUsenetHealthDeadline(parent context.Context, cutoff time.Time, cause er
 	}()
 	return deadline, cancel
 }
+
+type usenetFallbackKey struct{}
+
+// WithUsenetFallback marks a check whose next routing pass has a playable source.
+func WithUsenetFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, usenetFallbackKey{}, true)
+}
+
+func HasUsenetFallback(ctx context.Context) bool {
+	ready, _ := ctx.Value(usenetFallbackKey{}).(bool)
+	return ready
+}

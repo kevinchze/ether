@@ -887,7 +887,9 @@ func (p *pool) dialDetachable(ctx context.Context, ticket dialTicket, policy soc
 
 	// A read with no alternate provider or copy needs this connection.
 	var deadline <-chan time.Time
-	if p.alternative.Load() || core.ExplicitPlay(ctx) {
+	progress := core.SourceProgressFrom(ctx)
+	anotherCopy := progress != nil && progress.Checks > 1 || core.HasUsenetFallback(ctx)
+	if p.alternative.Load() || core.ExplicitPlay(ctx) && anotherCopy {
 		late := time.NewTimer(p.lateAfter())
 		defer late.Stop()
 		deadline = late.C

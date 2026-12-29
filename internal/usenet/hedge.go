@@ -365,6 +365,15 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prio
 		if current := serving.Load(); current != nil {
 			p, promoted = current.pool, current.promoted
 		}
+		// During the first login the dial itself hands off to the next
+		// provider. A simultaneous BODY hedge can fetch the same article
+		// there twice, or open a second login on the only account.
+		if p != nil && core.ExplicitPlay(ctx) && p.handshake.Load() == 0 && p.establishedCount() == 0 {
+			start = time.Now()
+			timer.Reset(h.policy.recheck)
+			timerC = timer.C
+			return
+		}
 		if wait := h.threshold(p, isOvertaken || blocksWindow) - time.Since(start); wait > 0 && late == nil {
 			if windowHead != nil && !blocksWindow {
 				wait = min(wait, h.policy.recheck)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -154,7 +155,7 @@ func TestSlowLoginCanStillJoinThePool(t *testing.T) {
 				}
 				time.Sleep(delay)
 				if first.BodyRequests("a@x")+next.BodyRequests("a@x") != 1 {
-					t.Error("duplicate BODY")
+					t.Errorf("duplicate BODY: first %+v, second %+v", first.Stats(), next.Stats())
 				}
 				if delay < loginHeadStart && next.Stats().Accepted != 0 {
 					t.Error("went elsewhere before the head start ended")
@@ -167,5 +168,38 @@ func TestSlowLoginCanStillJoinThePool(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestOnlyProviderSlowLoginOnPlay(t *testing.T) {
+	for _, delay := range []time.Duration{1500 * time.Millisecond, 3 * time.Second} {
+		for _, stat := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/stat=%t", delay, stat), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					s := nntptest.Start(t, nntptest.Options{Pipe: true, Username: "u", Password: "p"})
+					addSeg(t, s, "a@x", []byte("film"))
+					s.SetFault(func(cmd, arg string) nntptest.Fault {
+						if cmd == "AUTHINFO" && strings.HasPrefix(arg, "PASS") {
+							return nntptest.Fault{Delay: delay}
+						}
+						return nntptest.Fault{}
+					})
+					f := New([]config.UsenetProvider{s.Provider("only", 4)}, Options{KeepAlive: -1, MinIdle: -1, DialContext: s.Dial})
+					defer f.Close()
+					ctx := core.WithExplicitPlay(t.Context())
+					start := time.Now()
+					if stat {
+						found, err := f.StatMany(ctx, []string{"a@x"})
+						if err != nil || !found["a@x"] {
+							t.Fatalf("STAT after %v: %v, %v", time.Since(start), found, err)
+						}
+					}
+					data, err := f.Body(ctx, "a@x", nil, core.PriorityLive)
+					if err != nil || string(data) != "film" || time.Since(start) != delay || s.Stats().Accepted != 1 {
+						t.Fatalf("BODY after %v: %q, %v, %d connections", time.Since(start), data, err, s.Stats().Accepted)
+					}
+				})
+			})
+		}
 	}
 }

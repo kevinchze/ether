@@ -41,6 +41,12 @@ func (pass *resolvePass) prepareCandidates() passAnswer {
 	if core.IsAutoVersionSelector(pass.req.Prefer) && !pass.req.PreferredOnly &&
 		pass.pin == nil && pass.titleChoice == nil && pass.showChoice == nil {
 		pass.ctx = context.WithValue(pass.ctx, unpinnedAutoKey{}, true)
+		// The fallback pass is outside this window, even when a cached
+		// torrent can play immediately if the news server stays silent.
+		if pass.shareDiscovery && core.ExplicitPlay(pass.ctx) && len(pass.candidates) == 1 &&
+			pass.skipLiveRescue(pass.ctx, pass.search, pass.searchedRows)() {
+			pass.ctx = core.WithUsenetFallback(pass.ctx)
+		}
 		if playbackSearch(pass.ctx) {
 			pass.ctx = withEquivalentGrace(pass.ctx, pass.early.firstArrival())
 		}
