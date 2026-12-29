@@ -405,6 +405,7 @@ type pictureSample struct {
 	backlog   int     // ticks waiting for the encoder
 	seq       int64   // newest finished segment
 	lag       time.Duration
+	yielding  bool // capacity needed elsewhere
 	provider  bool // whose own pauses make segments late as well
 	segment   time.Duration
 	fps       int
@@ -425,8 +426,6 @@ type pictureHealth struct {
 	epoch                                    uint64
 	speed                                    transcode.LiveEncodeSpeed
 	beforeResize                             float64
-	providerReturnTried                      bool
-	providerRoomSince                        time.Time
 	slowSince, healthySince, settled, raised time.Time
 	wait                                     time.Duration
 	backlog, late                            int
@@ -469,7 +468,9 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	} else {
 		h.slowSince = time.Time{}
 	}
-	if !h.slowSince.IsZero() || h.late > 0 {
+	// A late piece can come from a provider pause. It interrupts the
+	// quiet minute, but only pressure at the encoder can lower that feed.
+	if s.yielding || growing || s.speed > 0 && s.speed < .98 || s.segment > 0 && s.lag > s.segment/2 || !h.slowSince.IsZero() || h.late > 0 {
 		h.healthySince = now
 	}
 	if h.healthySince.IsZero() {
@@ -502,7 +503,6 @@ func (h *pictureHealth) returned(now time.Time) {
 func (h *pictureHealth) refused(now time.Time) { h.healthySince = now }
 
 func (h *pictureHealth) settle(now time.Time) {
-	h.providerRoomSince = time.Time{}
 	h.settled, h.slowSince, h.late, h.healthySince, h.repeats = now.Add(pictureSettle), time.Time{}, 0, now, nil
 }
 
@@ -529,7 +529,7 @@ func (q *broadcastFrameQueue) pressure() (repeating bool, repeats, backlog int) 
 // watchPicture keeps one encoder at the bitrate it should have, for its lifetime.
 func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 	if !b.shared() {
-		r.health.settle(time.Now()) // it stays lighter, so a slow start must not count
+		r.health.settle(time.Now()) // allow the provider to fill its first segment
 	}
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -610,12 +610,13 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	if source != r.health.source || epoch != r.health.epoch {
 		r.health.source, r.health.epoch = source, epoch
 		r.health.beforeResize = 0
-		r.health.providerRoomSince = time.Time{}
+		r.health.healthySince = now
 		r.health.speed = transcode.LiveEncodeSpeed{}
 		r.health.repeats = nil
 	}
 	growing := sample.backlog > r.health.backlog && sample.backlog > sample.fps/4
 	repeated := len(r.health.repeats) > 0 && sample.repeats > r.health.repeats[len(r.health.repeats)-1]
+	sample.yielding = yielding
 	down, up := r.health.observe(now, sample)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -623,32 +624,15 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 		return nil, r.busy
 	}
 	busy := r.busy
-	returnReady := false
-	if !b.shared() && busy {
-		// A live feed caps measured speed at about 1x. Only a trial
-		// can show whether the original size will now hold.
-		late := sample.segment > 0 && sample.lag > sample.segment/2
-		if yielding || down || late || growing || repeated || sample.repeating || sample.speed > 0 && sample.speed < .98 {
-			r.health.providerRoomSince = time.Time{}
-		} else if r.health.providerRoomSince.IsZero() {
-			r.health.providerRoomSince = now
-		} else {
-			healthy := min(now.Sub(r.health.providerRoomSince), now.Sub(r.health.healthySince))
-			// Once the smaller size has held, a later overload belongs
-			// to a new episode, even after our one return attempt.
-			if healthy >= pictureReturn {
-				r.health.beforeResize = 0
-			}
-			returnReady = !r.health.providerReturnTried && healthy >= 5*time.Minute
-		}
+	// A later overload is independent once the smaller size has held,
+	// even while a failed return is backing off.
+	if now.Sub(r.health.healthySince) >= pictureReturn {
+		r.health.beforeResize = 0
 	}
 	switch {
 	case down || yielding:
 		busy = true
-	case up && b.shared():
-		busy = false
-	case up && returnReady:
-		r.health.providerReturnTried = true
+	case up:
 		busy = false
 	}
 	want := b.wantLocked(r, busy)

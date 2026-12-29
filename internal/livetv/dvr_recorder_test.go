@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -68,7 +69,8 @@ func claimDVRFixture(t *testing.T, r *dvrRecorder) func() {
 	}
 }
 
-func TestDVRRecorderWritesSessionSegments(t *testing.T) {
+func recordSessionSegments(t *testing.T, cuts [][]byte) string {
+	t.Helper()
 	mockDVRFreeSpace(t)
 	nowFn, wait := dvrTestClock()
 	dir := t.TempDir()
@@ -81,6 +83,7 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 	if s.recorder == nil {
 		t.Fatal("dvr runtime missing")
 	}
+	var advance func()
 	tunes := 0
 	s.recorder.tune = func(ctx context.Context, u *core.User, channel string, caps core.ClientCaps, client string) (SessionInfo, error) {
 		tunes++
@@ -92,13 +95,33 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 		producer := s.newRelayProducer(ss, core.MediaInfo{}, core.ClientCaps{}, dec, relaySegment)
 		// The relay and the scheduled programme must use the same clock.
 		producer.tl.now = nowFn
-		if err := producer.adopt("relay-fixture", &growingLiveRelay{}, func() {}, core.MediaInfo{}, dec, relaySegment, true); err != nil {
-			t.Fatal(err)
-		}
-		ss.owned = s.runRelay(ss, producer)
-		t.Cleanup(ss.owned.close)
-		if err := s.awaitOwnedStart(ctx, ss); err != nil {
-			return SessionInfo{}, err
+		if cuts != nil {
+			// Publish each new span as the recording clock advances,
+			// so both changes occur while the same file is open.
+			tl := producer.tl
+			start := nowFn()
+			tl.lastPDT = start.Add(-time.Second)
+			i := 0
+			advance = func() {
+				tl.mu.Lock()
+				defer tl.mu.Unlock()
+				for i < len(cuts) && time.Duration(i)*time.Second <= nowFn().Sub(start) {
+					tl.publishLocked(&ownedSegment{ext: "ts", data: cuts[i], dur: time.Second, disc: i > 0}, start.Add(time.Duration(i)*time.Second))
+					i++
+				}
+			}
+			advance()
+			ss.owned = &ownedLease{tl: tl, relay: producer, release: producer.close}
+			t.Cleanup(ss.owned.close)
+		} else {
+			if err := producer.adopt("relay-fixture", &growingLiveRelay{}, func() {}, core.MediaInfo{}, dec, relaySegment, true); err != nil {
+				t.Fatal(err)
+			}
+			ss.owned = s.runRelay(ss, producer)
+			t.Cleanup(ss.owned.close)
+			if err := s.awaitOwnedStart(ctx, ss); err != nil {
+				return SessionInfo{}, err
+			}
 		}
 		s.mu.Lock()
 		s.sessions[ss.info.ID] = ss
@@ -114,7 +137,12 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 	// Saving a channel starts the service's own recorder loop. The job is
 	// marked active first so only this test's recorder runs it.
 	job := dvr.Job{ID: "job-under-test", UserID: owner.ID, Programme: p}
-	rec := &dvrRecorder{d: s.recorder, job: job, waitFor: wait}
+	rec := &dvrRecorder{d: s.recorder, job: job, waitFor: func(ctx context.Context, d time.Duration) {
+		wait(ctx, d)
+		if advance != nil {
+			advance()
+		}
+	}}
 	s.recorder.mu.Lock()
 	s.recorder.active[job.ID] = rec
 	s.recorder.mu.Unlock()
@@ -140,12 +168,27 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 	if !dvrInside(dir, r.Path) || filepath.Ext(r.Path) != ".ts" || !strings.Contains(r.Path, filepath.Join("TV", "Evening News")) {
 		t.Fatalf("path = %s", r.Path)
 	}
-	data, err := os.ReadFile(r.Path)
+	stat, err := os.Stat(r.Path)
+	if err != nil || stat.Size() != r.SizeBytes {
+		t.Fatalf("recorded size %d, file %v, err %v", r.SizeBytes, stat, err)
+	}
+	if _, err := os.Stat(r.Path + dvrPartialSuffix); !os.IsNotExist(err) {
+		t.Fatalf("partial left behind: %v", err)
+	}
+	if tunes != 1 {
+		t.Fatalf("tuned %d times", tunes)
+	}
+	return r.Path
+}
+
+func TestDVRRecorderWritesSessionSegments(t *testing.T) {
+	path := recordSessionSegments(t, nil)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "segment-") || int64(len(data)) != r.SizeBytes {
-		t.Fatalf("file %q, size %d", data, r.SizeBytes)
+	if !strings.Contains(string(data), "segment-") {
+		t.Fatalf("file %q", data)
 	}
 	// Each session segment is written once.
 	seen := map[string]bool{}
@@ -155,12 +198,47 @@ func TestDVRRecorderWritesSessionSegments(t *testing.T) {
 		}
 		seen[part] = true
 	}
-	if _, err := os.Stat(r.Path + dvrPartialSuffix); !os.IsNotExist(err) {
-		t.Fatalf("partial left behind: %v", err)
+}
+
+// Feed one MPEG-TS recording through two encoder changes and decode every picture.
+func TestDVRRecordingThroughPictureReturn(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " required")
+		}
 	}
-	if tunes != 1 {
-		t.Fatalf("tuned %d times", tunes)
+	cuts := make([][]byte, 3)
+	for i, size := range []string{"320x180", "160x90", "320x180"} {
+		cmd := exec.CommandContext(t.Context(), "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s="+size+":r=25:d=1", "-c:v", "libx264", "-threads", "1", "-preset", "ultrafast", "-mpegts_flags", "+initial_discontinuity", "-output_ts_offset", fmt.Sprint(i), "-f", "mpegts", "-")
+		cut, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cuts[i] = cut
 	}
+	path := recordSessionSegments(t, cuts)
+	out, err := exec.CommandContext(t.Context(), "ffprobe", "-v", "error", "-select_streams", "v", "-show_frames", "-show_entries", "frame=stream_index,width,height", "-of", "csv=p=0", path).CombinedOutput()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		want := "0,320,180"
+		if frames >= 25 && frames < 50 {
+			want = "0,160,90"
+		}
+		if !strings.HasPrefix(line, want) {
+			t.Fatalf("frame %d: %s, want %s", frames, line, want)
+		}
+		frames++
+	}
+	if frames != 75 {
+		t.Fatalf("decoded %d frames", frames)
+	}
+	t.Logf("decoded %d pictures in one stream through both size changes", frames)
 }
 
 func TestDVRShutdownKeepsRecording(t *testing.T) {

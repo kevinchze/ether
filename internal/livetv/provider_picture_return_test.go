@@ -43,7 +43,7 @@ func TestProviderPictureReturn(t *testing.T) {
 		h.runner.mu.Lock()
 		r.encoder.(*stepEncoder).speed = 1.0
 		h.runner.mu.Unlock()
-		time.Sleep(3*time.Minute + 30*time.Second)
+		time.Sleep(35 * time.Second)
 		r.queue.mu.Lock()
 		r.queue.frames = append(r.queue.frames, make([]broadcastQueuedFrame, 20)...)
 		r.queue.mu.Unlock()
@@ -52,39 +52,63 @@ func TestProviderPictureReturn(t *testing.T) {
 		r.queue.mu.Lock()
 		r.queue.frames = r.queue.frames[:len(r.queue.frames)-20]
 		r.queue.mu.Unlock()
-		time.Sleep(4 * time.Minute)
+		time.Sleep(50 * time.Second)
 		synctest.Wait()
 		b.mu.Lock()
 		if r.now.height != reduced {
 			t.Error("returned too soon")
 		}
 		b.mu.Unlock()
-		time.Sleep(time.Hour)
+		time.Sleep(15 * time.Second)
 		synctest.Wait()
 		b.mu.Lock()
 
 		if r.now.height != 1080 {
-			t.Errorf("1080 lowered to %d, after 1 hour free still %d, busy %v", reduced, r.now.height, r.busy)
+			t.Errorf("1080 lowered to %d, after a healthy minute still %d, busy %v", reduced, r.now.height, r.busy)
 		}
 		b.mu.Unlock()
-		// The original size still overloads the card. A second long recovery
-		// must not send the viewer back through the same interruption.
+		// The return failed soon after the change. Wait two quiet minutes.
 		load()
 		h.runner.mu.Lock()
-		r.encoder.(*stepEncoder).speed = 1.0
-		tries := h.runner.tries
+		r.encoder.(*stepEncoder).speed = 1
 		h.runner.mu.Unlock()
-		time.Sleep(time.Hour)
+		time.Sleep(90 * time.Second)
 		synctest.Wait()
 		b.mu.Lock()
-		if r.now.height != reduced {
-			t.Errorf("failed return did not stay at %d", reduced)
+		if r.now.height >= 1080 {
+			t.Error("returned before the longer wait")
 		}
 		b.mu.Unlock()
-		h.runner.mu.Lock()
-		defer h.runner.mu.Unlock()
-		if h.runner.tries != tries {
-			t.Error("tried a second return")
+		time.Sleep(40 * time.Second)
+		synctest.Wait()
+		b.mu.Lock()
+		if r.now.height != 1080 {
+			t.Errorf("second return did not restore height: %d", r.now.height)
 		}
+		b.mu.Unlock()
 	})
+}
+
+func TestPictureReturnWaitsForHealthyDelivery(t *testing.T) {
+	for _, provider := range []bool{false, true} {
+		h := pictureHealth{}
+		start := time.Unix(100, 0)
+		for i := range 106 {
+			s := pictureSample{provider: provider, seq: int64(i), segment: 2 * time.Second, fps: 25, speed: 1}
+			if i == 45 {
+				s.lag = 2 * time.Second
+			}
+			down, up := h.observe(start.Add(time.Duration(i)*time.Second), s)
+			if down || up != (i >= 105) {
+				t.Fatalf("provider=%t second %d down=%t up=%t", provider, i, down, up)
+			}
+		}
+		for i, want := range []time.Duration{2, 4, 8, 10, 10} {
+			h.returned(start)
+			h.lowered(start.Add(time.Second))
+			if h.wait != want*time.Minute {
+				t.Fatalf("failed return %d: wait %v", i, h.wait)
+			}
+		}
+	}
 }

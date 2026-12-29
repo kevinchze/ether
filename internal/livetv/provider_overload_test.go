@@ -47,7 +47,15 @@ func TestProviderPictureSeparateOverloads(t *testing.T) {
 					t.Errorf("unhelpful resize repeated: %d", got)
 				}
 			} else {
-				if got := run(1, 180); got != 1440 {
+				// After a failed return the next trial waits longer than a
+				// minute. A fresh overload in that interval can still step down.
+				if got := run(1, 90); got != 2160 {
+					t.Fatalf("return to source height: %d", got)
+				}
+				if got := run(.8, 50); got != 1440 {
+					t.Fatalf("failed return: %d", got)
+				}
+				if got := run(1, 80); got != 1440 {
 					t.Errorf("changed while healthy: %d", got)
 				}
 				if got := run(.7, 50); got != 1080 {
