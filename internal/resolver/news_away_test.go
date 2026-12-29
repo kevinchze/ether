@@ -63,7 +63,7 @@ func (x newsIndexer) FetchNZB(ctx context.Context, r core.Release) ([]byte, erro
 // Usenet comes first and a torrent of the title is ready. Both news providers are away
 // when somebody presses Play: the torrent plays soon, however the providers fail.
 func TestAReadyTorrentPlaysWhileTheNewsProvidersAreAway(t *testing.T) {
-	for _, away := range []string{"refused", "full", "silent"} {
+	for _, away := range []string{"refused", "full", "silent", "silent alone"} {
 		t.Run(away, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				payload := make([]byte, 2<<20)
@@ -74,7 +74,11 @@ func TestAReadyTorrentPlaysWhileTheNewsProvidersAreAway(t *testing.T) {
 				servers := map[string]*nntptest.Server{}
 				var providers []config.UsenetProvider
 				var nzb []byte
-				for _, name := range []string{"one", "two"} {
+				names := []string{"one", "two"}
+				if away == "silent alone" {
+					names = names[:1]
+				}
+				for _, name := range names {
 					srv := nntptest.Start(t, nntptest.Options{Pipe: true, Latency: 20 * time.Millisecond})
 					post, err := srv.Post(files, 64<<10, nntptest.PostOptions{})
 					if err != nil {
