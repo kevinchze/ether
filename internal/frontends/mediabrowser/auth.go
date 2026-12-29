@@ -813,6 +813,7 @@ func (i *instance) routes() error {
 			_, token, err := i.viewer(r)
 			if err == nil {
 				i.keyReveals.forgetCreator(token)
+				i.deferred.dropToken(token)
 				if !frontend.IsAPIKeyCredential(token) {
 					err = i.host.Identity.Revoke(r.Context(), token)
 				}

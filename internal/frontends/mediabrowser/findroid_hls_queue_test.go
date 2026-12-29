@@ -234,7 +234,7 @@ func setupNeighbourStageProto(t *testing.T, client, protocol, deviceID, token st
 				return &frontend.Viewer{ID: 2}, nil
 			}
 			return &frontend.Viewer{ID: 1}, nil
-		}},
+		}, RevokeFunc: func(context.Context, string) error { return nil }},
 		Sessions: broker, Capabilities: frontendtest.Capabilities{}, Experience: exp, ClientIP: anonClientIP,
 		SurfaceURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/" + protocol, nil },
 	}
@@ -809,6 +809,24 @@ func TestFindroidPlanHeldDoesNotBlockDirectReopen(t *testing.T) {
 	close(a.planRelease)
 	if code := <-first; code != 200 {
 		t.Fatalf("deferred read after release = %d", code)
+	}
+}
+
+// Sign-out ends the record at once: its address then opens nothing.
+func TestDeferredAddressEndsAtSignOut(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	address := answerPath(t, s.playbackInfo(t, s.episodes[2].Key))
+	out := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/jellyfin/Sessions/Logout", nil)
+	r.Header.Set("Authorization", s.auth)
+	r.Header.Set("X-Test-IP", s.peerIP())
+	s.inst.Handler().ServeHTTP(out, r)
+	if out.Code != 204 {
+		t.Fatalf("logout = %d: %s", out.Code, out.Body.String())
+	}
+	if w := s.get(t, address, false); w.Code == 200 {
+		t.Fatalf("deferred address after sign-out = 200, want refused")
 	}
 }
 

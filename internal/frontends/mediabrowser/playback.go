@@ -772,6 +772,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		capability.Client.PreferredSourceHeight = opts.MaxHeight
 	}
 	planBase := frontend.PlanRequest{Viewer: v, Device: dev, Protocol: i.protocol, Item: key, Channel: channel, Version: version, ResolvedRelease: resolvedRelease, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: intent}
+	if channel == "" && strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") {
+		// The one record for this signed-in Findroid device is written
+		// at its signed-in questions.
+		i.deferred.update(v, dev, credential, planBase)
+	}
 	planCtx := r.Context()
 	if playback && channel == "" {
 		planCtx = frontend.WithPlaybackRequestTime(frontend.WithPlaybackDelivery(planCtx), requested)
@@ -904,36 +909,38 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	playID := ""
-	queuedToken := ""
-	if queued {
-		queuedToken = i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
+	findroidHLS := queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" &&
+		strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid")
+	if queued && !findroidHLS {
+		i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
 	}
 	if !playback && channel == "" && !interleaveRemux && (opts.DirectPlay || opts.DirectStream) {
 		if path := i.lazySourceURL(r, credential, planBase); path != "" {
 			source["Path"] = path
 		}
 	}
-	if queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" &&
-		strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") {
+	if findroidHLS {
 		// A deferred neighbour has no session yet, but its answer must
-		// still name the address that opens it: the item's own master
-		// playlist, whose first read plans and opens the session. The
-		// lazy file address above would be taken for a plain file.
-		itemID := ids.RatingKeyGUID(key)
-		address := "/Videos/" + itemID + "/master.m3u8"
-		if queuedToken != "" {
-			address += "?" + deferredTokenParam + "=" + queuedToken
-		}
-		source["TranscodingUrl"] = address
-		source["TranscodingSubProtocol"] = "hls"
-		source["SupportsTranscoding"] = true
-		delete(source, "Path")
-		if strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") && plan.Media.Video() != nil {
-			source["Protocol"] = "Http"
-			source["SupportsDirectPlay"] = false
-			source["SupportsDirectStream"] = false
-			if base := i.verifiedMediaBase(r); base != "" {
-				source["Path"] = base + address
+		// still name the address that opens it: the device record's
+		// address for this episode, whose first read opens it under
+		// the record. The lazy file address above would be taken for
+		// a plain file. What belongs to this episode alone — version
+		// and asked track numbers — rides in the address under its
+		// hash; the position is taken from the saved place at open.
+		if rec := i.deferred.get(v.ID, dev.ID); rec != nil {
+			ep := deferredEpisode{version: version, audio: intent.AudioOrdinal, subtitle: intent.SubtitleOrdinal}
+			address := "/Videos/" + ids.RatingKeyGUID(key) + "/master.m3u8?" + i.deferred.deferredQuery(rec, key, ep)
+			source["TranscodingUrl"] = address
+			source["TranscodingSubProtocol"] = "hls"
+			source["SupportsTranscoding"] = true
+			delete(source, "Path")
+			if plan.Media.Video() != nil {
+				source["Protocol"] = "Http"
+				source["SupportsDirectPlay"] = false
+				source["SupportsDirectStream"] = false
+				if base := i.verifiedMediaBase(r); base != "" {
+					source["Path"] = base + address
+				}
 			}
 		}
 	}
@@ -2499,10 +2506,16 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 	}
 	if sessionID == "" && !explicitSession && channel == "" && format == frontend.StreamHLS && r.Method == http.MethodGet {
 		if tokens := route.Query(r.URL.Query(), deferredTokenParam); len(tokens) > 0 {
-			if len(tokens) != 1 || !i.reopenDeferredToken(w, r, key, tokens[0], viewer, access.Device) {
+			if len(tokens) != 1 || !i.serveDeferredAddress(w, r, key, tokens[0], viewer, access.Device) {
 				http.NotFound(w, r)
 			}
 			return
+		}
+		if rec := i.deferred.get(viewer.ID, access.Device.ID); rec != nil {
+			if url, opened := i.openDeferredRecord(r, rec, key, deferredEpisodeOf(r)); opened &&
+				i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true) {
+				return
+			}
 		}
 		if i.reopenDeferredHLS(w, r, i.peerAddr(r), key, viewer, access.Device) {
 			return

@@ -2,7 +2,6 @@ package mediabrowser
 
 import (
 	"context"
-	"crypto/rand"
 	"net"
 	"net/http"
 	"net/netip"
@@ -58,13 +57,8 @@ type anonEntry struct {
 	// servedHLS marks a served time earned by an HLS playlist or piece,
 	// the reads that prove a converted title is the one playing.
 	servedHLS bool
-	// deferredToken is the unguessable mark a deferred neighbour's
-	// answer carries in its address. It names this note alone — its
-	// person, device and episode go with the entry, never in the
-	// address — and it is carried onto the session the note opens.
-	deferredToken string
-	expires       time.Time
-	seq           uint64
+	expires   time.Time
+	seq       uint64
 }
 
 // anonIndex is a bounded, per-instance map from (peer, item) to the most
@@ -321,25 +315,6 @@ func (x *anonIndex) lookupFor(peer netip.Addr, item frontend.RatingKey, viewerID
 	return best, found
 }
 
-// lookupToken finds the one note a deferred address's mark names.
-func (x *anonIndex) lookupToken(token string) (anonEntry, bool) {
-	if token == "" {
-		return anonEntry{}, false
-	}
-	now := time.Now()
-	x.mu.Lock()
-	defer x.mu.Unlock()
-	x.pruneLocked(now)
-	for _, list := range x.entries {
-		for _, e := range list {
-			if e.deferredToken == token && e.expires.After(now) {
-				return e, true
-			}
-		}
-	}
-	return anonEntry{}, false
-}
-
 // lookup returns the newest unexpired entry for a peer and item.
 func (x *anonIndex) lookup(peer netip.Addr, item frontend.RatingKey) (anonEntry, bool) {
 	if !peer.IsValid() || item == 0 {
@@ -450,12 +425,6 @@ func untrustedForwardedPeer(r *http.Request, resolved netip.Addr) bool {
 // channel is opened and read through the LiveStreams endpoints, and a
 // credential-less channel request has no session to match against.
 func (i *instance) rememberAnonymousSession(r *http.Request, viewer *frontend.Viewer, sessionID string, item frontend.RatingKey, channel string, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest) {
-	i.rememberAnonymousSessionMarked(r, viewer, sessionID, item, channel, device, version, detailSrc, sourceID, plan, "")
-}
-
-// rememberAnonymousSessionMarked files a session together with its
-// deferred mark in one step, so no read can find the session without it.
-func (i *instance) rememberAnonymousSessionMarked(r *http.Request, viewer *frontend.Viewer, sessionID string, item frontend.RatingKey, channel string, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest, token string) {
 	if i.anon == nil || viewer == nil || sessionID == "" || item == 0 {
 		return
 	}
@@ -467,7 +436,7 @@ func (i *instance) rememberAnonymousSessionMarked(r *http.Request, viewer *front
 	i.anon.remember(anonEntry{
 		sessionID: sessionID, peerAddr: peer, item: item, channel: channel,
 		version: version, detailSrc: detailSrc, sourceID: sourceID, viewer: *viewer,
-		device: device, plan: &plan, deferredToken: token,
+		device: device, plan: &plan,
 	})
 }
 
@@ -554,32 +523,21 @@ func (i *instance) deferHLSNeighbour(r *http.Request, viewer *frontend.Viewer, d
 const deferredTokenParam = "etherDeferred"
 
 // rememberQueuedPlayback records a deferred queue entry: no session yet, and
-// the plan request its stream opens one from. It returns the note's mark
-// for the address the answer carries.
-func (i *instance) rememberQueuedPlayback(r *http.Request, viewer *frontend.Viewer, item frontend.RatingKey, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest) string {
+// the plan request its stream opens one from.
+func (i *instance) rememberQueuedPlayback(r *http.Request, viewer *frontend.Viewer, item frontend.RatingKey, device frontend.Device, version, detailSrc, sourceID string, plan frontend.PlanRequest) {
 	if i.anon == nil || viewer == nil || item == 0 {
-		return ""
+		return
 	}
 	peer := i.peerAddr(r)
 	if !peer.IsValid() {
-		return ""
+		return
 	}
 	plan.Viewer = nil
 	plan.Intent.Estimate = false
-	// A second ask for the same pending episode keeps the first mark:
-	// the player's queue may still hold the first address.
-	token := ""
-	if existing, ok := i.anon.lookupFor(peer, item, viewer.ID, device.ID); ok &&
-		existing.sessionID == "" && existing.version == version && existing.detailSrc == detailSrc && existing.deferredToken != "" {
-		token = existing.deferredToken
-	} else {
-		token = rand.Text()
-	}
 	i.anon.remember(anonEntry{
 		peerAddr: peer, item: item, version: version, detailSrc: detailSrc, sourceID: sourceID,
-		viewer: *viewer, device: device, plan: &plan, superseded: true, deferredToken: token,
+		viewer: *viewer, device: device, plan: &plan, superseded: true,
 	})
-	return token
 }
 
 // noteAnonymousTimeline keeps a device's credential-less windows in step
@@ -716,15 +674,7 @@ func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key fronten
 	}
 	selectEntry := func() (anonEntry, bool) {
 		if want != nil {
-			if entry, ok := i.anon.lookupFor(peer, key, want.viewer.ID, want.device.ID); ok {
-				return entry, true
-			}
-			// The phone may have changed network since the answer: the
-			// note is still filed at its old address.
-			if want.peerAddr != peer {
-				return i.anon.lookupFor(want.peerAddr, key, want.viewer.ID, want.device.ID)
-			}
-			return anonEntry{}, false
+			return i.anon.lookupFor(peer, key, want.viewer.ID, want.device.ID)
 		}
 		if viewer != nil {
 			return i.anon.lookupFor(peer, key, viewer.ID, device.ID)
@@ -786,11 +736,7 @@ func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key fronten
 		_ = i.host.Sessions.Stop(r.Context(), access, session.ID)
 		return "", false
 	}
-	i.rememberAnonymousSessionMarked(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request, entry.deferredToken)
-	if entry.peerAddr != peer {
-		// Filed now under the reader's address; the old note goes.
-		i.anon.forget(entry.peerAddr, key, viewer.ID, device.ID)
-	}
+	i.rememberAnonymousSession(r, viewer, session.ID, key, entry.channel, device, entry.version, entry.detailSrc, entry.sourceID, request)
 	return url, true
 }
 
@@ -799,25 +745,6 @@ func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key fronten
 func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
 	url, ok := i.openDeferredHLS(r, peer, key, viewer, device, nil)
 	if !ok {
-		return false
-	}
-	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
-}
-
-// reopenDeferredToken serves a first read at a deferred address's mark.
-// The mark alone names the note: an unknown or expired mark is refused
-// and never falls back to another note at the same address. With
-// credentials, the signed-in person and device must be the note's own.
-func (i *instance) reopenDeferredToken(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, token string, viewer *frontend.Viewer, device frontend.Device) bool {
-	if i.anon == nil {
-		return false
-	}
-	entry, ok := i.anon.lookupToken(token)
-	if !ok || entry.item != key || !findroidEntry(entry) {
-		return false
-	}
-	url, opened := i.openDeferredHLS(r, i.peerAddr(r), key, viewer, device, &entry)
-	if !opened {
 		return false
 	}
 	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
@@ -869,7 +796,7 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 		if format != frontend.StreamHLS || r.Method != http.MethodGet || len(tokens) != 1 {
 			return false
 		}
-		return i.reopenDeferredToken(w, r, key, tokens[0], nil, frontend.Device{})
+		return i.serveDeferredAddress(w, r, key, tokens[0], nil, frontend.Device{})
 	}
 	peer := i.peerAddr(r)
 	entry, ok := i.anon.lookup(peer, key)

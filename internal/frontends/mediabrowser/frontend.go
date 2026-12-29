@@ -60,7 +60,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	r := &route.Router{}
 
 	life, cancel := context.WithCancel(ctx)
-	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex(), plays: foregroundPlays}
+	inst := &instance{host: host, info: info, router: r, protocol: protocol, life: life, cancel: cancel, extraClient: newExtraHTTPClient(host.DirectProxy), anon: newAnonIndex(), deferred: newDeferredRecords(), plays: foregroundPlays}
 	if protocol == "jellyfin" && host.ClientsDir != "" {
 		inst.webClient = webclient.New(filepath.Join(host.ClientsDir, "jellyfin-web"), host.MetadataHTTP)
 		inst.webClient.ReadOnly = host.ClientsDirReadOnly
@@ -260,6 +260,7 @@ type instance struct {
 	// Emby and when the host supplies no clients directory.
 	webClient               *webclient.Installer
 	anon                    *anonIndex
+	deferred                *deferredRecords
 	keyReveals              apiKeyRevealStore
 	unsupportedPolicyLogged sync.Map
 	// subtitleLists records whether the last item source sent to a viewer
