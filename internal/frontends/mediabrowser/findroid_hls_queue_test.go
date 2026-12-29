@@ -288,6 +288,9 @@ func answerPath(t *testing.T, answer neighbourAnswer) string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if parsed.RawQuery != "" {
+			return parsed.EscapedPath() + "?" + parsed.RawQuery
+		}
 		return parsed.EscapedPath()
 	}
 	return "/jellyfin" + source.TranscodingUrl
@@ -368,8 +371,8 @@ func TestConvertedEpisodeNeighboursDoNotStopIt(t *testing.T) {
 			t.Fatalf("neighbour answer sources = %+v", answer.MediaSources)
 		}
 		source := answer.MediaSources[0]
-		if !strings.HasSuffix(source.TranscodingUrl, "/master.m3u8") || source.TranscodingSubProtocol != "hls" || !source.SupportsTranscoding ||
-			source.Protocol != "Http" || !strings.HasSuffix(source.Path, "/master.m3u8") || strings.Contains(source.Path, "/sessions/lazy/") {
+		if !strings.Contains(source.TranscodingUrl, "/master.m3u8?etherDeferred=") || source.TranscodingSubProtocol != "hls" || !source.SupportsTranscoding ||
+			source.Protocol != "Http" || !strings.Contains(source.Path, "/master.m3u8?etherDeferred=") || strings.Contains(source.Path, "/sessions/lazy/") {
 			t.Fatalf("neighbour answer names no HLS address: %+v", source)
 		}
 	}
@@ -586,6 +589,56 @@ func TestNeighbourAskFromOtherAppsOpensAtOnce(t *testing.T) {
 	}
 }
 
+// A kept address with a retired session id whose reopen fails to start
+// is also one try: no second plan through another path on that read,
+// and the next read of the same address opens it.
+func TestKeptAddressFailedStartStaysOneTry(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	current := s.playCurrent(t)
+	kept := answerPath(t, s.currentAnswer)
+	nextAnswer := s.playbackInfo(t, s.episodes[2].Key)
+	if w := s.get(t, answerPath(t, nextAnswer), true); w.Code != 200 {
+		t.Fatalf("next = %d: %s", w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	plansBefore := *s.plans
+	s.mu.Unlock()
+	*s.failStarts = 1
+	if w := s.get(t, kept, false); w.Code == 200 {
+		t.Fatalf("kept address with a failed start = 200, want an error")
+	}
+	s.mu.Lock()
+	plansAfter := *s.plans
+	s.mu.Unlock()
+	if plansAfter != plansBefore+1 {
+		t.Fatalf("failed kept read planned %d times, want one try", plansAfter-plansBefore)
+	}
+	if w := s.get(t, kept, false); w.Code != 200 {
+		t.Fatalf("kept address retry = %d: %s", w.Code, w.Body.String())
+	} else {
+		s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(current), false)
+	}
+}
+
+// For another app, two people at one address keep beta.1's answer: the
+// second person's note replaced the first one's, so after the second
+// stops a credential-less read is refused, not answered from the first.
+func TestOtherAppTwoPeopleStopLeavesNoNote(t *testing.T) {
+	a := setupNeighbourStageProto(t, "Jellyfin Web", "jellyfin", "phone-a", "grant-a")
+	b := a.as("Jellyfin Web", "phone-b", "grant-b")
+	current := a.playCurrent(t)
+	b.playCurrent(t)
+	stop := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/jellyfin/Sessions/Playing/Stopped",
+		strings.NewReader(`{"ItemId":"`+ids.RatingKeyGUID(current)+`","PlaySessionId":"`+b.currentAnswer.PlaySessionID+`","PositionTicks":600000000}`))
+	r.Header.Set("Authorization", b.auth)
+	r.Header.Set("X-Test-IP", "192.0.2.1")
+	a.inst.Handler().ServeHTTP(stop, r)
+	if w := a.get(t, "/jellyfin/Videos/"+ids.RatingKeyGUID(current)+"/master.m3u8", false); w.Code == 200 {
+		t.Fatalf("credential-less read after the second person stopped = 200, want refused as on beta.1")
+	}
+}
+
 // Two people in one home, one outside address, the same three episodes:
 // each 2 -> 3 -> 2 gets their own session, and the other's keeps running.
 func TestTwoViewersOneAddressKeepTheirOwnSessions(t *testing.T) {
@@ -602,10 +655,10 @@ func TestTwoViewersOneAddressKeepTheirOwnSessions(t *testing.T) {
 	if answerA.PlaySessionID != "" || answerB.PlaySessionID != "" {
 		t.Fatalf("neighbour asks opened: A %+v B %+v", answerA, answerB)
 	}
-	if w := a.get(t, answerPath(t, answerA), true); w.Code != 200 {
+	if w := a.get(t, answerPath(t, answerA), false); w.Code != 200 {
 		t.Fatalf("A next = %d: %s", w.Code, w.Body.String())
 	}
-	if w := b.get(t, answerPath(t, answerB), true); w.Code != 200 {
+	if w := b.get(t, answerPath(t, answerB), false); w.Code != 200 {
 		t.Fatalf("B next = %d: %s", w.Code, w.Body.String())
 	}
 	live := a.liveSessions()

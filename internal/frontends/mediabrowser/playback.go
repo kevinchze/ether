@@ -904,8 +904,9 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	}
 
 	playID := ""
+	queuedToken := ""
 	if queued {
-		i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
+		queuedToken = i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
 	}
 	if !playback && channel == "" && !interleaveRemux && (opts.DirectPlay || opts.DirectStream) {
 		if path := i.lazySourceURL(r, credential, planBase); path != "" {
@@ -919,7 +920,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		// playlist, whose first read plans and opens the session. The
 		// lazy file address above would be taken for a plain file.
 		itemID := ids.RatingKeyGUID(key)
-		source["TranscodingUrl"] = "/Videos/" + itemID + "/master.m3u8"
+		address := "/Videos/" + itemID + "/master.m3u8"
+		if queuedToken != "" {
+			address += "?" + deferredTokenParam + "=" + queuedToken
+		}
+		source["TranscodingUrl"] = address
 		source["TranscodingSubProtocol"] = "hls"
 		source["SupportsTranscoding"] = true
 		delete(source, "Path")
@@ -928,7 +933,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			source["SupportsDirectPlay"] = false
 			source["SupportsDirectStream"] = false
 			if base := i.verifiedMediaBase(r); base != "" {
-				source["Path"] = base + "/Videos/" + itemID + "/master.m3u8"
+				source["Path"] = base + address
 			}
 		}
 	}
@@ -2492,9 +2497,16 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 		i.serveUniversalAudio(w, r, viewer, access, key, version, detailSource, expectedETag)
 		return
 	}
-	if sessionID == "" && !explicitSession && channel == "" && format == frontend.StreamHLS && r.Method == http.MethodGet &&
-		i.reopenDeferredHLS(w, r, i.peerAddr(r), key, viewer, access.Device) {
-		return
+	if sessionID == "" && !explicitSession && channel == "" && format == frontend.StreamHLS && r.Method == http.MethodGet {
+		if tokens := route.Query(r.URL.Query(), deferredTokenParam); len(tokens) > 0 {
+			if len(tokens) != 1 || !i.reopenDeferredToken(w, r, key, tokens[0], viewer, access.Device) {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		if i.reopenDeferredHLS(w, r, i.peerAddr(r), key, viewer, access.Device) {
+			return
+		}
 	}
 	if sessionID == "" {
 		http.NotFound(w, r)
