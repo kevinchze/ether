@@ -62,6 +62,7 @@ type DirectStream struct {
 type session struct {
 	piece                mediacheck.Play
 	recording            bool                   // tuned by the recorder, nobody watches it
+	grantPiece           mediacheck.Play        // of the questions about its stream grant alone (RelayedPiece)
 	velaLive             *core.VelaLivePlayback // immutable observations replaced under mu
 	velaEventMu          sync.Mutex
 	velaReplaced         bool                         // a Go Live successor retained the public Vela ID
