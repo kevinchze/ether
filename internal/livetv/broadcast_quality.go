@@ -482,9 +482,15 @@ func (h *pictureHealth) observe(now time.Time, s pictureSample) (down, up bool) 
 	return false, now.Sub(h.healthySince) >= h.wait
 }
 
-func (h *pictureHealth) lowered(now time.Time) {
-	if !h.raised.IsZero() && now.Sub(h.raised) < pictureReturnFail {
-		h.wait = min(2*max(h.wait, pictureReturn), pictureReturnMax)
+func (h *pictureHealth) lowered(now time.Time, provider bool) {
+	factor, limit, hold := 2, pictureReturnMax, pictureReturnFail
+	if provider {
+		// Retrying a larger provider picture can cause repeated stutters
+		// on a weak encoder. Reset only after ten minutes at full size.
+		factor, limit, hold = 5, time.Hour, 10*time.Minute
+	}
+	if !h.raised.IsZero() && now.Sub(h.raised) < hold {
+		h.wait = min(time.Duration(factor)*max(h.wait, pictureReturn), limit)
 	} else {
 		h.wait = pictureReturn
 	}
@@ -587,7 +593,7 @@ func (b *broadcast) watchPicture(ctx context.Context, r *broadcastRendition) {
 		case !applied:
 			r.health.refused(now)
 		case busy && !was:
-			r.health.lowered(now)
+			r.health.lowered(now, sample.provider)
 		case was && !busy:
 			r.health.returned(now)
 		default:

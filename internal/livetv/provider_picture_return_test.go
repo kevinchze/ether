@@ -67,19 +67,19 @@ func TestProviderPictureReturn(t *testing.T) {
 			t.Errorf("1080 lowered to %d, after a healthy minute still %d, busy %v", reduced, r.now.height, r.busy)
 		}
 		b.mu.Unlock()
-		// The return failed soon after the change. Wait two quiet minutes.
+		// The return failed soon after the change. Wait five quiet minutes.
 		load()
 		h.runner.mu.Lock()
 		r.encoder.(*stepEncoder).speed = 1
 		h.runner.mu.Unlock()
-		time.Sleep(90 * time.Second)
+		time.Sleep(290 * time.Second)
 		synctest.Wait()
 		b.mu.Lock()
 		if r.now.height >= 1080 {
 			t.Error("returned before the longer wait")
 		}
 		b.mu.Unlock()
-		time.Sleep(40 * time.Second)
+		time.Sleep(20 * time.Second)
 		synctest.Wait()
 		b.mu.Lock()
 		if r.now.height != 1080 {
@@ -103,12 +103,62 @@ func TestPictureReturnWaitsForHealthyDelivery(t *testing.T) {
 				t.Fatalf("provider=%t second %d down=%t up=%t", provider, i, down, up)
 			}
 		}
-		for i, want := range []time.Duration{2, 4, 8, 10, 10} {
+		waits := []time.Duration{2, 4, 8, 10, 10}
+		if provider {
+			waits = []time.Duration{5, 25, 60, 60, 60}
+		}
+		for i, want := range waits {
 			h.returned(start)
-			h.lowered(start.Add(time.Second))
+			h.lowered(start.Add(time.Second), provider)
 			if h.wait != want*time.Minute {
 				t.Fatalf("failed return %d: wait %v", i, h.wait)
 			}
 		}
+	}
+}
+
+func TestProviderReturnSchedule(t *testing.T) {
+	for _, weak := range []bool{false, true} {
+		h := pictureHealth{}
+		start := time.Unix(100, 0)
+		full := true
+		var attempts []int
+		for sec := range 3 * 60 * 60 {
+			now := start.Add(time.Duration(sec) * time.Second)
+			s := pictureSample{provider: true, fps: 25, speed: 1, repeating: sec < 30 || weak && full}
+			down, up := h.observe(now, s)
+			if down && full {
+				h.lowered(now, true)
+				full = false
+			} else if up && !full {
+				h.returned(now)
+				full = true
+				attempts = append(attempts, sec)
+			}
+		}
+		// Second 29 was the last sample under load.
+		want := 1
+		if weak {
+			want = 5
+		}
+		if len(attempts) != want || attempts[0] != 89 || !weak && !full {
+			t.Errorf("weak=%t returns at seconds %v", weak, attempts)
+		}
+	}
+}
+
+func TestProviderReturnLateOverload(t *testing.T) {
+	h := pictureHealth{wait: 5 * time.Minute}
+	now := time.Unix(100, 0)
+	h.returned(now)
+	h.lowered(now.Add(3*time.Minute), true)
+	if h.wait != 25*time.Minute {
+		t.Errorf("three-minute return left wait %v", h.wait)
+	}
+	now = now.Add(time.Hour)
+	h.returned(now)
+	h.lowered(now.Add(10*time.Minute), true)
+	if h.wait != time.Minute {
+		t.Errorf("ten-minute return left wait %v", h.wait)
 	}
 }
