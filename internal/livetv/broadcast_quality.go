@@ -275,6 +275,10 @@ func (b *broadcast) settleLocked(r *broadcastRendition, busy bool) *stepChange {
 }
 
 func (b *broadcast) retuneLocked(r *broadcastRendition, want pictureStep, busy bool) *stepChange {
+	return b.retuneIfLocked(r, want, busy, nil)
+}
+
+func (b *broadcast) retuneIfLocked(r *broadcastRendition, want pictureStep, busy bool, stillWanted func() bool) *stepChange {
 	if heading, was := r.headingLocked(); heading.same(want) && was == busy {
 		return r.change
 	}
@@ -296,6 +300,7 @@ func (b *broadcast) retuneLocked(r *broadcastRendition, want pictureStep, busy b
 	from := r.now
 	from.height = cmp.Or(from.height, b.format.Height)
 	to := step(want)
+	to.StillWanted = stillWanted
 	if !b.shared() && want.height == 0 && r.now.height > 0 {
 		to.Work.Height = b.format.Height
 	}
@@ -632,14 +637,7 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	growing := sample.backlog > r.health.backlog && sample.backlog > sample.fps/4
 	repeated := len(r.health.repeats) > 0 && sample.repeats > r.health.repeats[len(r.health.repeats)-1]
 	if sample.provider {
-		if p, ok := b.planner.(*providerBroadcastPlanner); ok {
-			p.mu.Lock()
-			sample.interrupted = p.openingStandby.Load() || p.standby != nil && !p.standby.ready()
-			p.mu.Unlock()
-		}
-		b.mu.Lock()
-		sample.interrupted = sample.interrupted || b.qualityHeld || b.qualityGap.After(r.health.healthySince)
-		b.mu.Unlock()
+		sample.interrupted = b.providerInterrupted(r.health.healthySince)
 	}
 	sample.yielding = yielding
 	down, up := r.health.observe(now, sample)
@@ -676,7 +674,28 @@ func (b *broadcast) stepPicture(now time.Time, r *broadcastRendition, sample pic
 	if want.kbps > r.now.kbps && !up && !r.health.steady(now) {
 		return nil, r.busy
 	}
+	if sample.provider && r.busy && !busy {
+		// The source can change while we wait for the next segment boundary.
+		since := r.health.healthySince
+		return b.retuneIfLocked(r, want, busy, func() bool {
+			return !b.providerInterrupted(since) && b.qualitySource.Load() == source && (source == nil || source.decodeEpoch.Load() == epoch)
+		}), r.busy
+	}
 	return b.settleLocked(r, busy), r.busy
+}
+
+func (b *broadcast) providerInterrupted(since time.Time) bool {
+	if p, ok := b.planner.(*providerBroadcastPlanner); ok {
+		p.mu.Lock()
+		waiting := p.openingStandby.Load() || p.standby != nil && !p.standby.ready()
+		p.mu.Unlock()
+		if waiting {
+			return true
+		}
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.qualityHeld || b.qualityGap.After(since)
 }
 
 // steady reports that nothing is wrong right now.

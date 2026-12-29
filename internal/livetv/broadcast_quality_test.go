@@ -118,6 +118,10 @@ func (e *stepEncoder) Retune(to, _ transcode.RetuneStep) <-chan transcode.Retune
 	}
 	if e.runner.hold {
 		e.runner.held = append(e.runner.held, func() {
+			if to.StillWanted != nil && !to.StillWanted() {
+				done <- transcode.RetuneResult{Err: transcode.ErrRetuneSuperseded}
+				return
+			}
 			e.runner.mu.Lock()
 			defer e.runner.mu.Unlock()
 			e.apply(to, done)

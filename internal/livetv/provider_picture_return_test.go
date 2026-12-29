@@ -165,7 +165,7 @@ func TestProviderReturnLateOverload(t *testing.T) {
 }
 
 func TestPictureReturnAfterInterruption(t *testing.T) {
-	for _, kind := range []string{"queue", "hold", "screen", "standby", "refused"} {
+	for _, kind := range []string{"queue", "hold", "paced", "cut", "screen", "standby", "refused"} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
@@ -241,7 +241,35 @@ func TestPictureReturnAfterInterruption(t *testing.T) {
 				}
 				time.Sleep(58 * time.Second)
 				synctest.Wait()
-				if kind == "standby" {
+				if kind == "cut" {
+					h.runner.mu.Lock()
+					h.runner.hold = true
+					h.runner.mu.Unlock()
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+					h.runner.mu.Lock()
+					pending := len(h.runner.held)
+					h.runner.mu.Unlock()
+					b.qualitySource.Store(&providerBroadcastDecoder{})
+					h.runner.release()
+					synctest.Wait()
+					if pending != 1 || h.running() != "7500" {
+						t.Fatalf("source changed before cut with %d pending, now %s", pending, h.running())
+					}
+				} else if kind == "paced" {
+					pacer := newReservePacer(b.format)
+					defer pacer.reset(nil)
+					frame, fresh, ok := pacer.next(&broadcastInput{}, 960, .965, func() (transcode.RawFrame, bool) {
+						return transcode.RawFrame{Video: []byte{1}, PCM: make([]byte, 960*4), HeldPicture: true}, true
+					})
+					if !ok || !fresh || !pacer.active {
+						t.Fatal("expected a newly paced pair")
+					}
+					b.mu.Lock()
+					b.notePicture(fresh, frame)
+					b.mu.Unlock()
+					frame.ReleaseVideo()
+				} else if kind == "standby" {
 					p.mu.Lock()
 					p.standby = &steadyStandby{}
 					p.mu.Unlock()
@@ -250,15 +278,19 @@ func TestPictureReturnAfterInterruption(t *testing.T) {
 					b.notePicture(kind == "hold", transcode.RawFrame{HeldPicture: kind == "hold"})
 					b.mu.Unlock()
 				}
-				time.Sleep(5 * time.Second)
-				synctest.Wait()
+				if kind != "cut" {
+					time.Sleep(5 * time.Second)
+					synctest.Wait()
+				}
 				p.mu.Lock()
 				p.standby = nil
 				p.mu.Unlock()
 				if h.running() != "7500" {
 					t.Fatal("raised during interruption")
 				}
-				b.qualitySource.Store(&providerBroadcastDecoder{})
+				if kind != "cut" {
+					b.qualitySource.Store(&providerBroadcastDecoder{})
+				}
 				b.mu.Lock()
 				b.notePicture(true, transcode.RawFrame{})
 				b.mu.Unlock()

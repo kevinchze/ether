@@ -75,6 +75,19 @@ func TestPictureChangeNeverRunsWithoutItsReservation(t *testing.T) {
 	}
 }
 
+func TestRetuneRechecksAtCut(t *testing.T) {
+	e := &continuousEncoder{}
+	wanted := true
+	done := e.Retune(RetuneStep{StillWanted: func() bool { return wanted }}, RetuneStep{})
+	wanted = false
+	if e.retunes.take() != nil {
+		t.Fatal("obsolete return would stop the running encoder")
+	}
+	if result := <-done; !errors.Is(result.Err, ErrRetuneSuperseded) {
+		t.Fatalf("result: %+v", result)
+	}
+}
+
 func TestRetuneRequestsAreAlwaysAnswered(t *testing.T) {
 	e := &continuousEncoder{}
 	first, second := e.Retune(RetuneStep{}, RetuneStep{}), e.Retune(RetuneStep{}, RetuneStep{})
