@@ -912,7 +912,8 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			source["Path"] = path
 		}
 	}
-	if queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" {
+	if queued && channel == "" && plan.HLS && plan.Decision.Kind != "directplay" &&
+		strings.EqualFold(strings.TrimSpace(dev.Client), "Findroid") {
 		// A deferred neighbour has no session yet, but its answer must
 		// still name the address that opens it: the item's own master
 		// playlist, whose first read plans and opens the session. The

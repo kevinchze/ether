@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 )
 
@@ -30,16 +29,12 @@ func (i *instance) serveSessionMedia(w http.ResponseWriter, r *http.Request) {
 	// The address a player keeps for an episode it left names the retired
 	// session. Its master read opens that episode again, as a
 	// credential-less file's read does, and serves the new session.
-	if r.Method == http.MethodGet && resource == "master.m3u8" && i.anon != nil {
-		if entry, ok := i.anon.entryBySession(i.peerAddr(r), session); ok && entry.superseded && entry.plan != nil {
-			if _, _, live := i.liveAnonymousSession(r, entry); !live {
-				if mediaPath, opened := i.openDeferredHLS(r, i.peerAddr(r), entry.item, nil, frontend.Device{}); opened {
-					forward := r.Clone(r.Context())
-					forward.URL.Path, forward.URL.RawPath = mediaPath, ""
-					i.serveSessionMedia(w, forward)
-					return
-				}
-			}
+	if r.Method == http.MethodGet && resource == "master.m3u8" {
+		if mediaPath, _, opened := i.reopenRetiredHLSMaster(r, session); opened {
+			forward := r.Clone(r.Context())
+			forward.URL.Path, forward.URL.RawPath = mediaPath, ""
+			i.serveSessionMedia(w, forward)
+			return
 		}
 	}
 	if r.Method == http.MethodGet && hlsMediaResource(resource) && i.anon != nil {

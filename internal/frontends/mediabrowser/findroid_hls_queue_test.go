@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,28 @@ type neighbourStage struct {
 	blockSession  *string
 	blockEntered  chan struct{}
 	blockRelease  chan struct{}
+
+	mu           *sync.Mutex
+	protocol     string
+	plans        *int
+	sessionsSeen chan struct{}
+	holdPlan     *frontend.RatingKey
+	planEntered  chan struct{}
+	planRelease  chan struct{}
+}
+
+// as returns the same stage speaking as another person and device.
+func (s *neighbourStage) as(client, deviceID, token string) *neighbourStage {
+	other := *s
+	other.auth = `MediaBrowser Client="` + client + `", Device="Phone", DeviceId="` + deviceID + `", Version="1.2.0", Token="` + token + `"`
+	other.currentAnswer = neighbourAnswer{}
+	return &other
+}
+
+func (s *neighbourStage) liveSessions() []frontend.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(*s.live)
 }
 
 type neighbourAnswer struct {
@@ -46,6 +70,11 @@ type neighbourAnswer struct {
 }
 
 func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
+	t.Helper()
+	return setupNeighbourStageProto(t, client, "jellyfin", "phone", "grant-a")
+}
+
+func setupNeighbourStageProto(t *testing.T, client, protocol, deviceID, token string) *neighbourStage {
 	t.Helper()
 	show := core.ShowKey(42)
 	episodes := []frontend.Title{
@@ -82,20 +111,38 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 			return frontend.Page{}, frontend.ErrNotFound
 		},
 	}
+	var mu sync.Mutex
 	var live []frontend.Session
 	var intents []frontend.PlayIntent
 	planItems := map[string]frontend.RatingKey{}
 	opened := 0
+	plans := 0
 	failStarts := 0
 	blockSession := ""
 	blockEntered := make(chan struct{}, 1)
 	blockRelease := make(chan struct{})
 	blocked := false
+	sessionsSeen := make(chan struct{}, 100)
+	var holdPlan frontend.RatingKey
+	planEntered := make(chan struct{}, 1)
+	planRelease := make(chan struct{})
+	planHeld := false
 	broker := frontendtest.Sessions{
 		PlanFunc: func(_ context.Context, req frontend.PlanRequest) (frontend.PlayPlan, error) {
+			mu.Lock()
+			plans++
 			id := "plan-" + ids.RatingKeyGUID(req.Item)
 			planItems[id] = req.Item
 			intents = append(intents, req.Intent)
+			hold := holdPlan != 0 && req.Item == holdPlan && !planHeld
+			if hold {
+				planHeld = true
+			}
+			mu.Unlock()
+			if hold {
+				planEntered <- struct{}{}
+				<-planRelease
+			}
 			return frontend.PlayPlan{
 				ID: id, HLS: true, Transcoding: true, Estimated: req.Intent.Estimate,
 				Decision: frontend.Decision{Kind: "transcode"},
@@ -106,15 +153,30 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 			}, nil
 		},
 		OpenFunc: func(_ context.Context, req frontend.OpenRequest) (frontend.Session, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			opened++
 			id := fmt.Sprintf("session-%d", opened)
 			// One session per device, as the broker keeps it: an open
-			// retires what the device had before.
-			live = []frontend.Session{{ID: id, Item: planItems[req.PlanID], Protocol: "jellyfin", Device: req.Device, MediaPath: "/sessions/media/" + id + "/scoped/master.m3u8"}}
-			return live[0], nil
+			// retires what that device had before, nobody else's.
+			live = slices.DeleteFunc(live, func(s frontend.Session) bool { return s.Device.ID == req.Device.ID })
+			session := frontend.Session{ID: id, Item: planItems[req.PlanID], Protocol: frontend.Protocol(protocol), ViewerID: req.Viewer.ID, Device: req.Device, MediaPath: "/sessions/media/" + id + "/scoped/master.m3u8"}
+			live = append(live, session)
+			return session, nil
 		},
-		SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) { return live, nil },
+		SessionsFunc: func(context.Context, frontend.SessionAccess) ([]frontend.Session, error) {
+			mu.Lock()
+			out := slices.Clone(live)
+			mu.Unlock()
+			select {
+			case sessionsSeen <- struct{}{}:
+			default:
+			}
+			return out, nil
+		},
 		StartStreamFunc: func(_ context.Context, _ frontend.SessionAccess, id string, _ frontend.StreamRequest) (string, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			if failStarts > 0 {
 				failStarts--
 				return "", errors.New("stream start failed")
@@ -122,19 +184,25 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 			return "/sessions/media/" + id + "/scoped/master.m3u8", nil
 		},
 		StopFunc: func(_ context.Context, _ frontend.SessionAccess, id string) error {
-			if len(live) == 1 && live[0].ID == id {
-				live = nil
-			}
+			mu.Lock()
+			defer mu.Unlock()
+			live = slices.DeleteFunc(live, func(s frontend.Session) bool { return s.ID == id })
 			return nil
 		},
 		ServeMediaFunc: func(w http.ResponseWriter, r *http.Request) {
 			parts := strings.Split(r.URL.Path, "/")
-			if len(parts) < 4 || len(live) == 0 || live[0].ID != parts[3] {
+			mu.Lock()
+			serving := len(parts) >= 4 && slices.ContainsFunc(live, func(s frontend.Session) bool { return s.ID == parts[3] })
+			block := serving && blockSession != "" && parts[3] == blockSession && !blocked
+			if block {
+				blocked = true
+			}
+			mu.Unlock()
+			if !serving {
 				http.NotFound(w, r) // a retired session answers nothing
 				return
 			}
-			if blockSession != "" && parts[3] == blockSession && !blocked {
-				blocked = true
+			if block {
 				blockEntered <- struct{}{}
 				<-blockRelease
 			}
@@ -150,13 +218,22 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 		},
 	}
 	host := frontend.Host{
-		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+		Identity: frontendtest.Identity{ResolveFunc: func(_ context.Context, credential string) (*frontend.Viewer, error) {
+			if credential == "grant-b" {
+				return &frontend.Viewer{ID: 2}, nil
+			}
 			return &frontend.Viewer{ID: 1}, nil
 		}},
 		Sessions: broker, Capabilities: frontendtest.Capabilities{}, Experience: exp, ClientIP: anonClientIP,
-		SurfaceURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/jellyfin", nil },
+		SurfaceURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/" + protocol, nil },
 	}
-	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), host)
+	var inst frontend.Instance
+	var err error
+	if protocol == "emby" {
+		inst, err = (Emby{MachineID: "test"}).Mount(context.Background(), host)
+	} else {
+		inst, err = (Jellyfin{MachineID: "test"}).Mount(context.Background(), host)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,14 +241,16 @@ func setupNeighbourStage(t *testing.T, client string) *neighbourStage {
 	return &neighbourStage{
 		inst: inst, episodes: episodes, opened: &opened, live: &live, intents: &intents,
 		failStarts: &failStarts, blockSession: &blockSession, blockEntered: blockEntered, blockRelease: blockRelease,
-		auth: `MediaBrowser Client="` + client + `", Device="Phone", DeviceId="phone", Version="1.2.0", Token="grant"`,
+		mu: &mu, protocol: protocol, plans: &plans, sessionsSeen: sessionsSeen,
+		holdPlan: &holdPlan, planEntered: planEntered, planRelease: planRelease,
+		auth: `MediaBrowser Client="` + client + `", Device="Phone", DeviceId="` + deviceID + `", Version="1.2.0", Token="` + token + `"`,
 	}
 }
 
 func (s *neighbourStage) playbackInfo(t *testing.T, key frontend.RatingKey) neighbourAnswer {
 	t.Helper()
 	body := `{"IsPlayback":true,"MaxStreamingBitrate":100000000,"DeviceProfile":{"Name":"Direct play all","MaxStreamingBitrate":40000000,"DirectPlayProfiles":[],"TranscodingProfiles":[]}}`
-	r := httptest.NewRequest("POST", "/jellyfin/Items/"+ids.RatingKeyGUID(key)+"/PlaybackInfo", strings.NewReader(body))
+	r := httptest.NewRequest("POST", "/"+s.protocol+"/Items/"+ids.RatingKeyGUID(key)+"/PlaybackInfo", strings.NewReader(body))
 	r.Header.Set("Authorization", s.auth)
 	r.Header.Set("X-Test-IP", "192.0.2.1")
 	w := httptest.NewRecorder()
@@ -234,7 +313,7 @@ func (s *neighbourStage) readPiece(t *testing.T, body, itemID string, withAuth b
 		}
 		path = parsed.EscapedPath()
 	} else if !strings.HasPrefix(next, "/") {
-		path = "/jellyfin/Videos/" + itemID + "/" + next
+		path = "/" + s.protocol + "/Videos/" + itemID + "/" + next
 	}
 	w := s.get(t, path, withAuth)
 	if strings.Contains(next, ".m3u8") {
@@ -253,13 +332,14 @@ func (s *neighbourStage) playCurrent(t *testing.T) (current frontend.RatingKey) 
 	t.Helper()
 	current = s.episodes[1].Key
 	s.currentAnswer = s.playbackInfo(t, current)
-	if s.currentAnswer.code != 200 || s.currentAnswer.PlaySessionID != "session-1" {
+	id := s.currentAnswer.PlaySessionID
+	if s.currentAnswer.code != 200 || id == "" {
 		t.Fatalf("play current episode: %+v", s.currentAnswer)
 	}
-	if w := s.get(t, "/jellyfin/Videos/"+ids.RatingKeyGUID(current)+"/master.m3u8?PlaySessionId=session-1", true); w.Code != 200 {
+	if w := s.get(t, "/"+s.protocol+"/Videos/"+ids.RatingKeyGUID(current)+"/master.m3u8?PlaySessionId="+id, true); w.Code != 200 {
 		t.Fatalf("current playlist = %d: %s", w.Code, w.Body.String())
 	}
-	if w := s.get(t, "/sessions/media/session-1/scoped/base/0.ts", false); w.Code != http.StatusPartialContent {
+	if w := s.get(t, "/sessions/media/"+id+"/scoped/base/0.ts", false); w.Code != http.StatusPartialContent {
 		t.Fatalf("current piece = %d", w.Code)
 	}
 	return current
@@ -366,16 +446,31 @@ func TestDeferredHLSFirstStartFailureRetriesSameAddress(t *testing.T) {
 }
 
 // Two first reads of the same address at once both get the session the
-// first one opened.
+// first one opened. The first read's plan is held until the second has
+// also looked and seen no session, so both really race the open.
 func TestDeferredHLSConcurrentFirstReadsShareSession(t *testing.T) {
 	s := setupNeighbourStage(t, "Findroid")
 	s.playCurrent(t)
 	next := s.episodes[2].Key
 	address := answerPath(t, s.playbackInfo(t, next))
+	*s.holdPlan = next
 	codes := make(chan int, 2)
-	for range 2 {
-		go func() { codes <- s.get(t, address, true).Code }()
+	go func() { codes <- s.get(t, address, true).Code }()
+	select {
+	case <-s.planEntered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first read never reached its plan")
 	}
+	for len(s.sessionsSeen) > 0 {
+		<-s.sessionsSeen
+	}
+	go func() { codes <- s.get(t, address, true).Code }()
+	select {
+	case <-s.sessionsSeen:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second read never looked for a session")
+	}
+	close(s.planRelease)
 	for range 2 {
 		select {
 		case code := <-codes:
@@ -386,8 +481,11 @@ func TestDeferredHLSConcurrentFirstReadsShareSession(t *testing.T) {
 			t.Fatal("concurrent first reads did not finish")
 		}
 	}
-	if *s.opened != 2 {
-		t.Fatalf("concurrent first reads opened %d sessions, want current plus one", *s.opened)
+	s.mu.Lock()
+	opened := *s.opened
+	s.mu.Unlock()
+	if opened != 2 {
+		t.Fatalf("concurrent first reads opened %d sessions, want current plus one", opened)
 	}
 }
 
@@ -437,6 +535,11 @@ func TestKeptAddressOfLeftEpisodeReopensIt(t *testing.T) {
 	if len(*s.live) != 1 || (*s.live)[0].Item != next {
 		t.Fatalf("after next live = %v", *s.live)
 	}
+	// The player asks about episode 2 again before Previous; that ask
+	// must not erase what the kept address names.
+	if answer := s.playbackInfo(t, current); answer.code != 200 || answer.PlaySessionID != "" {
+		t.Fatalf("prefetch of the left episode = %+v, want deferred", answer)
+	}
 	w := s.get(t, kept, false)
 	if w.Code != 200 {
 		t.Fatalf("kept address %q of the left episode = %d: %s", kept, w.Code, w.Body.String())
@@ -445,20 +548,117 @@ func TestKeptAddressOfLeftEpisodeReopensIt(t *testing.T) {
 	if len(*s.live) != 1 || (*s.live)[0].Item != current {
 		t.Fatalf("after previous back live = %v", *s.live)
 	}
+	// The same kept address again is served from the reopened session.
+	if w := s.get(t, kept, false); w.Code != 200 {
+		t.Fatalf("kept address second read = %d: %s", w.Code, w.Body.String())
+	}
 }
 
 // The deferral is Findroid's alone: the same ask from another app opens
-// a session at once, as it always has.
+// a session at once, as it always has, and a delayed retry of the left
+// episode's kept address answers 404 while the new one keeps playing.
 func TestNeighbourAskFromOtherAppsOpensAtOnce(t *testing.T) {
-	for _, client := range []string{"Jellyfin Web", "Jellyfin Android TV", "Swiftfin"} {
-		t.Run(client, func(t *testing.T) {
-			s := setupNeighbourStage(t, client)
+	for _, tc := range []struct{ client, protocol string }{
+		{"Jellyfin Web", "jellyfin"}, {"Jellyfin Android TV", "jellyfin"}, {"Swiftfin", "jellyfin"}, {"Emby", "emby"},
+	} {
+		t.Run(tc.client, func(t *testing.T) {
+			s := setupNeighbourStageProto(t, tc.client, tc.protocol, "phone", "grant-a")
 			s.playCurrent(t)
-			if answer := s.playbackInfo(t, s.episodes[2].Key); answer.code != 200 || answer.PlaySessionID == "" || *s.opened != 2 {
+			kept := answerPath(t, s.currentAnswer)
+			answer := s.playbackInfo(t, s.episodes[2].Key)
+			if answer.code != 200 || answer.PlaySessionID == "" || *s.opened != 2 {
 				t.Fatalf("neighbour ask = %+v opened=%d, want a session at once", answer, *s.opened)
+			}
+			if w := s.get(t, kept, true); w.Code != http.StatusNotFound {
+				t.Fatalf("delayed retry of the left episode = %d, want 404 as before", w.Code)
+			}
+			if w := s.get(t, "/sessions/media/"+answer.PlaySessionID+"/scoped/base/0.ts", false); w.Code != http.StatusPartialContent {
+				t.Fatalf("new episode piece after the retry = %d, want it still playing", w.Code)
+			}
+			// The scoped form of the kept address too.
+			if w := s.get(t, "/sessions/media/"+s.currentAnswer.PlaySessionID+"/scoped/master.m3u8", false); w.Code != http.StatusNotFound {
+				t.Fatalf("scoped retry of the left episode = %d, want 404 as before", w.Code)
+			}
+			if w := s.get(t, "/sessions/media/"+answer.PlaySessionID+"/scoped/base/1.ts", false); w.Code != http.StatusPartialContent {
+				t.Fatalf("new episode piece after the scoped retry = %d", w.Code)
 			}
 		})
 	}
+}
+
+// Two people in one home, one outside address, the same three episodes:
+// each 2 -> 3 -> 2 gets their own session, and the other's keeps running.
+func TestTwoViewersOneAddressKeepTheirOwnSessions(t *testing.T) {
+	a := setupNeighbourStageProto(t, "Findroid", "jellyfin", "phone-a", "grant-a")
+	b := a.as("Findroid", "phone-b", "grant-b")
+	current := a.episodes[1].Key
+	next := a.episodes[2].Key
+	a.playCurrent(t)
+	b.playCurrent(t)
+	keptA := answerPath(t, a.currentAnswer)
+	keptB := answerPath(t, b.currentAnswer)
+	answerA := a.playbackInfo(t, next)
+	answerB := b.playbackInfo(t, next)
+	if answerA.PlaySessionID != "" || answerB.PlaySessionID != "" {
+		t.Fatalf("neighbour asks opened: A %+v B %+v", answerA, answerB)
+	}
+	if w := a.get(t, answerPath(t, answerA), true); w.Code != 200 {
+		t.Fatalf("A next = %d: %s", w.Code, w.Body.String())
+	}
+	if w := b.get(t, answerPath(t, answerB), true); w.Code != 200 {
+		t.Fatalf("B next = %d: %s", w.Code, w.Body.String())
+	}
+	live := a.liveSessions()
+	if len(live) != 2 || live[0].Item != next || live[1].Item != next || live[0].ViewerID == live[1].ViewerID {
+		t.Fatalf("after both next live = %v, want each viewer's own episode 3", live)
+	}
+	bNext := live[1].ID
+	if w := a.get(t, keptA, false); w.Code != 200 {
+		t.Fatalf("A back to episode 2 = %d: %s", w.Code, w.Body.String())
+	}
+	if w := b.get(t, "/sessions/media/"+bNext+"/scoped/base/0.ts", false); w.Code != http.StatusPartialContent {
+		t.Fatalf("B's episode 3 after A went back = %d, want it still playing", w.Code)
+	}
+	if w := b.get(t, keptB, false); w.Code != 200 {
+		t.Fatalf("B back to episode 2 = %d: %s", w.Code, w.Body.String())
+	}
+	live = a.liveSessions()
+	byViewer := map[int64]frontend.Session{}
+	for _, session := range live {
+		byViewer[session.ViewerID] = session
+	}
+	if len(live) != 2 || byViewer[1].Item != current || byViewer[2].Item != current ||
+		byViewer[1].Device.ID != "phone-a" || byViewer[2].Device.ID != "phone-b" {
+		t.Fatalf("after both back live = %v, want each on their own episode 2", live)
+	}
+}
+
+// A credential-less first read whose stream start fails does not fall
+// through to a second plan and open on the same request; the next read
+// of the same address tries again and opens.
+func TestDeferredHLSCredentialLessFailedStartStaysOneTry(t *testing.T) {
+	s := setupNeighbourStage(t, "Findroid")
+	s.playCurrent(t)
+	next := s.episodes[2].Key
+	address := answerPath(t, s.playbackInfo(t, next))
+	s.mu.Lock()
+	plansBefore, openedBefore := *s.plans, *s.opened
+	s.mu.Unlock()
+	*s.failStarts = 1
+	if w := s.get(t, address, false); w.Code == 200 {
+		t.Fatalf("credential-less first read with a failed start = 200, want an error")
+	}
+	s.mu.Lock()
+	plansAfter, openedAfter := *s.plans, *s.opened
+	s.mu.Unlock()
+	if plansAfter != plansBefore+1 || openedAfter != openedBefore+1 {
+		t.Fatalf("failed read planned %d and opened %d times, want one try", plansAfter-plansBefore, openedAfter-openedBefore)
+	}
+	w := s.get(t, address, false)
+	if w.Code != 200 {
+		t.Fatalf("credential-less retry = %d: %s", w.Code, w.Body.String())
+	}
+	s.readPiece(t, w.Body.String(), ids.RatingKeyGUID(next), false)
 }
 
 // Only a playlist or a media piece counts as reading; a HEAD is filtered

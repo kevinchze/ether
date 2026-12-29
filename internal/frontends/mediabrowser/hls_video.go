@@ -203,15 +203,11 @@ func (i *instance) serveScopedVideoHLS(w http.ResponseWriter, r *http.Request, i
 	// The address a player keeps for an episode it left names the retired
 	// session. Its master read opens that episode again, as a
 	// credential-less file's read does, and serves the new session.
-	if r.Method == http.MethodGet && resource == "master.m3u8" && i.anon != nil {
-		if entry, ok := i.anon.entryBySession(i.peerAddr(r), session); ok && entry.superseded && entry.plan != nil {
-			if _, _, live := i.liveAnonymousSession(r, entry); !live {
-				if mediaPath, opened := i.openDeferredHLS(r, i.peerAddr(r), entry.item, nil, frontend.Device{}); opened {
-					if newSession, newGrant, _, valid := splitVideoMedia(strings.TrimPrefix(mediaPath, "/sessions/media/")); valid {
-						i.serveScopedVideoHLS(w, r, ids.RatingKeyGUID(entry.item), newSession, newGrant, resource, query, legacy)
-						return
-					}
-				}
+	if r.Method == http.MethodGet && resource == "master.m3u8" {
+		if mediaPath, entry, opened := i.reopenRetiredHLSMaster(r, session); opened {
+			if newSession, newGrant, _, valid := splitVideoMedia(strings.TrimPrefix(mediaPath, "/sessions/media/")); valid {
+				i.serveScopedVideoHLS(w, r, ids.RatingKeyGUID(entry.item), newSession, newGrant, resource, query, legacy)
+				return
 			}
 		}
 	}

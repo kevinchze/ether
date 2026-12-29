@@ -108,13 +108,35 @@ func (x *anonIndex) remember(e anonEntry) {
 	}
 	kept := x.entries[key][:0]
 	for _, existing := range x.entries[key] {
-		if existing.channel == e.channel && existing.version == e.version && existing.detailSrc == e.detailSrc {
+		if existing.channel != e.channel || existing.version != e.version || existing.detailSrc != e.detailSrc ||
+			(e.device.ID != "" && !sameAnonDevice(existing, e)) {
+			kept = append(kept, existing)
 			continue
 		}
-		kept = append(kept, existing)
+		// Same viewer, device and source shape. For Findroid a deferred
+		// note does not erase the session a kept address still names,
+		// and a new session keeps the old one, marked retired, for that
+		// address; lookup still wins for the newest. A session replaces
+		// its own deferred note, and a deferred note replaces an older
+		// one. Every other app replaces as it always has.
+		if findroidEntry(existing) && e.sessionID == "" && existing.sessionID != "" {
+			kept = append(kept, existing)
+			continue
+		}
+		if findroidEntry(existing) && e.sessionID != "" && existing.sessionID != "" && existing.sessionID != e.sessionID {
+			existing.superseded = true
+			kept = append(kept, existing)
+			continue
+		}
 	}
 	x.entries[key] = append(kept, e)
 	x.trimLocked()
+}
+
+// findroidEntry reports whether a note belongs to Findroid, the one app
+// the HLS neighbour rule applies to.
+func findroidEntry(e anonEntry) bool {
+	return strings.EqualFold(strings.TrimSpace(e.device.Client), "Findroid")
 }
 
 func sameAnonDevice(a, b anonEntry) bool {
@@ -207,7 +229,7 @@ func (x *anonIndex) noteHLSRead(peer netip.Addr, sessionID string) {
 			continue
 		}
 		for idx := range list {
-			if list[idx].sessionID == sessionID && !list[idx].superseded {
+			if list[idx].sessionID == sessionID && !list[idx].superseded && findroidEntry(list[idx]) {
 				list[idx].served = now
 				list[idx].servedHLS = true
 				list[idx].expires = now.Add(anonSessionTTL)
@@ -237,6 +259,30 @@ func (x *anonIndex) forget(peer netip.Addr, item frontend.RatingKey, viewerID in
 	} else {
 		x.entries[key] = kept
 	}
+}
+
+// lookupFor returns the newest unexpired entry for one viewer and
+// device on a peer and item: a home's shared outside address holds
+// several people's notes for the same episode.
+func (x *anonIndex) lookupFor(peer netip.Addr, item frontend.RatingKey, viewerID int64, deviceID string) (anonEntry, bool) {
+	if !peer.IsValid() || item == 0 {
+		return anonEntry{}, false
+	}
+	now := time.Now()
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.pruneLocked(now)
+	var best anonEntry
+	found := false
+	for _, e := range x.entries[anonKey{peer: peer, item: item}] {
+		if e.viewer.ID != viewerID || e.device.ID != deviceID || !e.expires.After(now) {
+			continue
+		}
+		if !found || e.seq > best.seq {
+			best, found = e, true
+		}
+	}
+	return best, found
 }
 
 // lookup returns the newest unexpired entry for a peer and item.
@@ -578,14 +624,29 @@ func (x *anonIndex) entryBySession(peer netip.Addr, sessionID string) (anonEntry
 // the caller's, after it. The note takes the session id only once its
 // stream has started, so a failed first read leaves the note as it was.
 // A second first read finds that session live and is served from it.
-func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) (string, bool) {
+// want, when given, is the note a by-session lookup already found: the
+// reopen works on that person's and device's note, never on the newest
+// note somebody else at the same address holds for the same episode.
+func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device, want *anonEntry) (string, bool) {
 	if i.anon == nil || i.host.Sessions == nil {
 		return "", false
 	}
 	i.anon.reopen.Lock()
 	defer i.anon.reopen.Unlock()
-	entry, ok := i.anon.lookup(peer, key)
-	if !ok || entry.plan == nil || entry.channel != "" {
+	if want != nil {
+		stored := want.viewer
+		viewer, device = &stored, want.device
+	}
+	var entry anonEntry
+	var ok bool
+	if want != nil {
+		entry, ok = i.anon.lookupFor(peer, key, want.viewer.ID, want.device.ID)
+	} else if viewer != nil {
+		entry, ok = i.anon.lookupFor(peer, key, viewer.ID, device.ID)
+	} else {
+		entry, ok = i.anon.lookup(peer, key)
+	}
+	if !ok || entry.plan == nil || entry.channel != "" || !findroidEntry(entry) {
 		return "", false
 	}
 	if viewer == nil {
@@ -638,11 +699,31 @@ func (i *instance) openDeferredHLS(r *http.Request, peer netip.Addr, key fronten
 // reopenDeferredHLS serves a deferred neighbour's first HLS read from
 // the session openDeferredHLS opened for it.
 func (i *instance) reopenDeferredHLS(w http.ResponseWriter, r *http.Request, peer netip.Addr, key frontend.RatingKey, viewer *frontend.Viewer, device frontend.Device) bool {
-	url, ok := i.openDeferredHLS(r, peer, key, viewer, device)
+	url, ok := i.openDeferredHLS(r, peer, key, viewer, device, nil)
 	if !ok {
 		return false
 	}
 	return i.serveAliasVideoHLS(w, r, ids.RatingKeyGUID(key), url, true)
+}
+
+// reopenRetiredHLSMaster opens the episode a kept master address names
+// when its session has been retired by a later open on the device.
+// Findroid only: for every other app the retired address answers as it
+// always has.
+func (i *instance) reopenRetiredHLSMaster(r *http.Request, session string) (string, anonEntry, bool) {
+	if i.anon == nil {
+		return "", anonEntry{}, false
+	}
+	peer := i.peerAddr(r)
+	entry, ok := i.anon.entryBySession(peer, session)
+	if !ok || !entry.superseded || entry.plan == nil || !findroidEntry(entry) {
+		return "", anonEntry{}, false
+	}
+	if _, _, live := i.liveAnonymousSession(r, entry); live {
+		return "", anonEntry{}, false
+	}
+	mediaPath, opened := i.openDeferredHLS(r, peer, entry.item, nil, frontend.Device{}, &entry)
+	return mediaPath, entry, opened
 }
 
 // serveAnonymousStream answers a credential-less stream alias by matching a
@@ -686,9 +767,16 @@ func (i *instance) serveAnonymousStream(w http.ResponseWriter, r *http.Request, 
 			return false
 		}
 	}
-	if format == frontend.StreamHLS && (entry.sessionID == "" || entry.superseded) && r.Method == http.MethodGet &&
-		i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{}) {
-		return true
+	if format == frontend.StreamHLS && (entry.sessionID == "" || entry.superseded) && r.Method == http.MethodGet {
+		if i.reopenDeferredHLS(w, r, peer, key, nil, frontend.Device{}) {
+			return true
+		}
+		if entry.sessionID == "" {
+			// A deferred note whose open failed is final for this read:
+			// no second plan and open through the direct-file path. The
+			// note itself is unchanged, so the next read can try again.
+			return false
+		}
 	}
 	access, sessions, found := i.liveAnonymousSession(r, entry)
 	if !found {
