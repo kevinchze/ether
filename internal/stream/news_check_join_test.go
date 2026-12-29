@@ -70,8 +70,21 @@ func TestLiveReaderJoinsRefusedCheck(t *testing.T) {
 			if err := <-check; !news.IsProviderBackoff(err) {
 				t.Fatalf("check: %v", err)
 			}
+			var later <-chan error
+			if !recovering {
+				synctest.Wait()
+				time.Sleep(3500 * time.Millisecond)
+				later = read(withBackoffHold(t.Context(), time.Now().Add(5*time.Second)))
+				synctest.Wait()
+			}
 			err = <-live
 			took := time.Since(start)
+			if later != nil {
+				laterErr := <-later
+				if elapsed := time.Since(start); !news.IsProviderBackoff(laterErr) || elapsed != 9500*time.Millisecond {
+					t.Errorf("second viewer joined at 4.5s, got %v at %v, want 9.5s", laterErr, elapsed)
+				}
+			}
 			if recovering && (err != nil || took != time.Second) || !recovering && (!news.IsProviderBackoff(err) || took != 5*time.Second) {
 				t.Fatalf("recovery %t, viewer after %v: %v", recovering, took, err)
 			}

@@ -1276,6 +1276,14 @@ func (e *Engine) fetchFlight(ctx context.Context, fl *flight, pf *postedFile, i 
 					ready, werr := bw.WaitProviderBackoff(waitCtx, id, err)
 					cancelWait()
 					if !ready || werr != nil {
+						// Another viewer can extend the shared hold while this
+						// wait still has the earlier deadline. Each reader's own
+						// timer continues to run in segmentOnce.
+						if errors.Is(werr, context.DeadlineExceeded) && !time.Now().Before(until) {
+							if next, live := e.flightHoldState(fl); next.After(until) && live != nil && live.Err() == nil {
+								continue
+							}
+						}
 						e.setFlightBackoff(fl, nil)
 						if ctx.Err() != nil && liveCtx.Err() != nil && time.Now().Before(until) {
 							return nil, false, ctx.Err()
